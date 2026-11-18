@@ -1,292 +1,437 @@
-// ===================== VDEX ROULETTE EVENT v1 =====================
-// Ивент «Русская рулетка» для голосового/текстового канала + интеграция достижений.
-// Виртуальная игра на выбывание: «БАХ» = вылет из раунда, никаких реальных действий.
+// ===================== VDEX ROULETTE · THE ROOM v2 =====================
+// Подключение: <script src="vx-roulette.js" defer></script> после остальных модулей.
+// Арт-направление:.dimная комната, лампа над столом, дерево/сукно/латунь/охра. Без неона.
 (function () {
     const LS_SND = 'vx_rr_snd';
-    let G = null, panel = null, tickTimer = null, lastBang = 0;
+    const SEATS = 8;
+    let G = null, panel = null, rot = 0, seenSpin = -1, spun = true;
+    let spinTO = null, ratchetIV = null, tickIV = null, lastResultT = 0, lastWinKey = null;
+    let achCache = {};
     const me = () => VXState.user || {};
     const chan = () => VXState.ui.activeChannelId || 'global';
+    const avatars = () => (VXState.ui && VXState.ui.avatars) || {};
+    const myRec = () => achCache[me().uid] || { stats: { games: 0, wins: 0, clicks: 0, deaths: 0 }, unlocked: [] };
+    const ACH_NAMES = { first: 'Первый курок', lucky: 'Везунчик', nerves: 'Стальные нервы', winner: 'Последний герой', champ: 'Чемпион арены', marked: 'Метка смерти', talisman: 'Ходячий талисман', duelist: 'Один на один', night: 'Ночной игрок', serial: 'Серийный игрок', host: 'Барабанщик', collector: 'Коллекционер' };
 
-    // ---------- звук (WebAudio, синтез, без файлов) ----------
+    // ---------- звук: дерево, металл, порох ----------
     const Snd = {
-        ctx: null,
-        on: localStorage.getItem(LS_SND) !== '0',
-        unlock() { if (!this.ctx) { try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} } if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume(); },
-        env(g, t0, a, d, peak) { g.gain.setValueAtTime(0.0001, t0); g.gain.exponentialRampToValueAtTime(peak, t0 + a); g.gain.exponentialRampToValueAtTime(0.0001, t0 + a + d); },
-        noise(dur) { const c = this.ctx, b = c.createBuffer(1, c.sampleRate * dur, c.sampleRate), d = b.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; const s = c.createBufferSource(); s.buffer = b; return s; },
-        click() { if (!this.on || !this.ctx) return; const c = this.ctx, t = c.currentTime, s = this.noise(0.06), f = c.createBiquadFilter(), g = c.createGain(); f.type = 'highpass'; f.frequency.value = 2500; s.connect(f); f.connect(g); g.connect(c.destination); this.env(g, t, 0.005, 0.06, 0.5); s.start(t); },
-        bang() { if (!this.on || !this.ctx) return; const c = this.ctx, t = c.currentTime, s = this.noise(0.5), f = c.createBiquadFilter(), g = c.createGain(); f.type = 'lowpass'; f.frequency.setValueAtTime(3000, t); f.frequency.exponentialRampToValueAtTime(120, t + 0.4); s.connect(f); f.connect(g); g.connect(c.destination); this.env(g, t, 0.005, 0.45, 0.9); s.start(t); const o = c.createOscillator(), g2 = c.createGain(); o.type = 'sine'; o.frequency.setValueAtTime(150, t); o.frequency.exponentialRampToValueAtTime(40, t + 0.35); o.connect(g2); g2.connect(c.destination); this.env(g2, t, 0.005, 0.35, 0.8); o.start(t); o.stop(t + 0.4); },
-        win() { if (!this.on || !this.ctx) return; const c = this.ctx, t = c.currentTime; [523, 659, 784, 1046].forEach((fr, i) => { const o = c.createOscillator(), g = c.createGain(); o.type = 'square'; o.frequency.value = fr; o.connect(g); g.connect(c.destination); this.env(g, t + i * 0.11, 0.01, 0.22, 0.18); o.start(t + i * 0.11); o.stop(t + i * 0.11 + 0.25); }); },
-        tick() { if (!this.on || !this.ctx) return; const c = this.ctx, t = c.currentTime, o = c.createOscillator(), g = c.createGain(); o.type = 'sine'; o.frequency.value = 1200; o.connect(g); g.connect(c.destination); this.env(g, t, 0.002, 0.04, 0.12); o.start(t); o.stop(t + 0.05); }
+        ctx: null, on: localStorage.getItem(LS_SND) !== '0', amb: null,
+        unlock() {
+            if (!this.ctx) { try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return; } }
+            if (this.ctx.state === 'suspended') this.ctx.resume();
+        },
+        noise(dur) { const c = this.ctx, b = c.createBuffer(1, Math.max(1, c.sampleRate * dur | 0), c.sampleRate), d = b.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; const s = c.createBufferSource(); s.buffer = b; return s; },
+        env(g, t, a, d, p) { g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(p, t + a); g.gain.exponentialRampToValueAtTime(0.0001, t + a + d); },
+        tick() { if (!this.on || !this.ctx) return; const c = this.ctx, t = c.currentTime, s = this.noise(0.03), f = c.createBiquadFilter(), g = c.createGain(); f.type = 'bandpass'; f.frequency.value = 2600; f.Q.value = 2; s.connect(f); f.connect(g); g.connect(c.destination); this.env(g, t, 0.002, 0.03, 0.22); s.start(t); },
+        join() { if (!this.on || !this.ctx) return; const c = this.ctx, t = c.currentTime, o = c.createOscillator(), g = c.createGain(); o.type = 'sine'; o.frequency.setValueAtTime(110, t); o.frequency.exponentialRampToValueAtTime(55, t + 0.16); o.connect(g); g.connect(c.destination); this.env(g, t, 0.004, 0.18, 0.5); o.start(t); o.stop(t + 0.2); const s = this.noise(0.08), f = c.createBiquadFilter(), g2 = c.createGain(); f.type = 'lowpass'; f.frequency.value = 900; s.connect(f); f.connect(g2); g2.connect(c.destination); this.env(g2, t, 0.003, 0.08, 0.25); s.start(t); },
+        click() { if (!this.on || !this.ctx) return; const c = this.ctx, t = c.currentTime, s = this.noise(0.05), f = c.createBiquadFilter(), g = c.createGain(); f.type = 'highpass'; f.frequency.value = 3200; s.connect(f); f.connect(g); g.connect(c.destination); this.env(g, t, 0.002, 0.05, 0.5); s.start(t); const o = c.createOscillator(), g2 = c.createGain(); o.type = 'triangle'; o.frequency.value = 1750; o.connect(g2); g2.connect(c.destination); this.env(g2, t, 0.002, 0.07, 0.2); o.start(t); o.stop(t + 0.09); },
+        bang() { if (!this.on || !this.ctx) return; const c = this.ctx, t = c.currentTime, s = this.noise(0.6), f = c.createBiquadFilter(), g = c.createGain(); f.type = 'lowpass'; f.frequency.setValueAtTime(4200, t); f.frequency.exponentialRampToValueAtTime(110, t + 0.5); s.connect(f); f.connect(g); g.connect(c.destination); this.env(g, t, 0.004, 0.55, 0.95); s.start(t); const o = c.createOscillator(), g2 = c.createGain(); o.type = 'sine'; o.frequency.setValueAtTime(140, t); o.frequency.exponentialRampToValueAtTime(34, t + 0.4); o.connect(g2); g2.connect(c.destination); this.env(g2, t, 0.004, 0.42, 0.85); o.start(t); o.stop(t + 0.45); },
+        win() { if (!this.on || !this.ctx) return; const c = this.ctx, t = c.currentTime; [392, 494, 587, 784].forEach((fr, i) => { const o = c.createOscillator(), g = c.createGain(); o.type = 'triangle'; o.frequency.value = fr; o.connect(g); g.connect(c.destination); this.env(g, t + i * 0.13, 0.01, 0.3, 0.22); o.start(t + i * 0.13); o.stop(t + i * 0.13 + 0.34); }); },
+        startAmb() {
+            if (!this.on || !this.ctx || this.amb) return;
+            const c = this.ctx, s = this.noise(2.5), f = c.createBiquadFilter(), g = c.createGain();
+            s.loop = true; f.type = 'lowpass'; f.frequency.value = 240; g.gain.value = 0.028;
+            s.connect(f); f.connect(g); g.connect(c.destination); s.start();
+            this.amb = { s: s, g: g };
+        },
+        stopAmb() { if (this.amb) { try { this.amb.s.stop(); } catch (e) {} this.amb = null; } },
+        setOn(v) { this.on = v; localStorage.setItem(LS_SND, v ? '1' : '0'); if (!v) this.stopAmb(); else if (panel) this.startAmb(); }
     };
 
+    // ---------- визуальный язык комнаты ----------
     const style = document.createElement('style');
     style.textContent = `
-#vrr-scrim{position:fixed;inset:0;background:radial-gradient(ellipse at 50% 30%,rgba(255,0,90,.14),transparent 60%),rgba(2,2,6,.86);backdrop-filter:blur(3px);z-index:9995;display:flex;align-items:center;justify-content:center;}
-#vrr-arena{width:min(560px,94vw);max-height:88vh;display:flex;flex-direction:column;background:linear-gradient(180deg,#0b0b12,#07070c);border:1px solid rgba(255,45,120,.45);border-radius:16px;box-shadow:0 0 40px rgba(255,45,120,.22),inset 0 0 60px rgba(0,229,255,.05);overflow:hidden;position:relative;font-family:var(--font-mono,monospace);}
-#vrr-arena::before{content:"";position:absolute;inset:0;pointer-events:none;background:repeating-linear-gradient(0deg,rgba(255,255,255,.025) 0 1px,transparent 1px 3px);mix-blend-mode:overlay;}
-#vrr-arena.shake{animation:vrrShake .45s;}
-@keyframes vrrShake{0%,100%{transform:none;}20%{transform:translate(-6px,3px) rotate(-.6deg);}40%{transform:translate(5px,-4px) rotate(.5deg);}60%{transform:translate(-4px,2px);}80%{transform:translate(3px,-2px);}}
-#vrr-flash{position:absolute;inset:0;background:radial-gradient(circle at 50% 45%,rgba(255,220,120,.95),rgba(255,45,120,.6) 40%,transparent 75%);opacity:0;pointer-events:none;transition:opacity .5s;}
-#vrr-flash.on{opacity:1;transition:opacity .02s;}
-.vrr-head{display:flex;align-items:center;gap:10px;padding:12px 14px;border-bottom:1px solid rgba(255,45,120,.3);background:rgba(255,45,120,.06);}
-.vrr-title{flex:1;color:#ff2d78;letter-spacing:3px;font-weight:800;font-size:14px;text-shadow:0 0 12px rgba(255,45,120,.7);}
-.vrr-hbtn{background:#101018;border:1px solid #2a2a3a;color:#9adfff;border-radius:8px;padding:5px 10px;cursor:pointer;font-size:13px;}
-.vrr-hbtn:hover{border-color:#00e5ff;color:#00e5ff;}
-.vrr-body{padding:14px;overflow-y:auto;flex:1;scrollbar-width:thin;scrollbar-color:#ff2d78 #101018;}
-.vrr-body::-webkit-scrollbar{width:8px;}
-.vrr-body::-webkit-scrollbar-track{background:#101018;}
-.vrr-body::-webkit-scrollbar-thumb{background:linear-gradient(#ff2d78,#7a1030);border-radius:4px;}
-.vrr-body::-webkit-scrollbar-thumb:hover{background:#ff2d78;}
-.vrr-cyl{display:block;margin:6px auto 10px;filter:drop-shadow(0 0 14px rgba(0,229,255,.35));}
-.vrr-cyl .rot{transition:transform .5s cubic-bezier(.2,1.4,.4,1);transform-origin:110px 110px;}
-.vrr-ch{fill:#0d0d16;stroke:#00e5ff;stroke-width:2;}
-.vrr-ch.hot{fill:#ff2d78;stroke:#ffd75e;filter:drop-shadow(0 0 8px #ff2d78);}
-.vrr-ch.spent{fill:#1a1a24;stroke:#3a3a4a;}
-.vrr-turnline{text-align:center;color:#ffd75e;font-size:13px;letter-spacing:1px;margin:4px 0 10px;text-shadow:0 0 10px rgba(255,215,94,.6);}
-.vrr-pull{display:block;width:100%;padding:14px;font-size:16px;font-weight:900;letter-spacing:3px;color:#0b0b12;background:linear-gradient(90deg,#ff2d78,#ff7a3c);border:none;border-radius:10px;cursor:pointer;box-shadow:0 0 22px rgba(255,45,120,.5);}
-.vrr-pull:disabled{background:#1a1a24;color:#555;box-shadow:none;cursor:not-allowed;}
-.vrr-pull:not(:disabled):hover{filter:brightness(1.15);}
-.vrr-players{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0;}
-.vrr-p{padding:5px 10px;border-radius:14px;border:1px solid #2a2a3a;background:#101018;color:#c8c8d8;font-size:11px;}
-.vrr-p.turn{border-color:#ffd75e;color:#ffd75e;box-shadow:0 0 10px rgba(255,215,94,.4);}
-.vrr-p.dead{opacity:.4;text-decoration:line-through;border-color:#552222;}
-.vrr-p.me{border-color:#00e5ff;}
-.vrr-log{border:1px solid #1c1c26;border-radius:10px;background:#0a0a10;padding:8px;max-height:130px;overflow-y:auto;font-size:11px;line-height:1.6;scrollbar-width:thin;scrollbar-color:#ff2d78 #0a0a10;}
-.vrr-log::-webkit-scrollbar{width:6px;}
-.vrr-log::-webkit-scrollbar-thumb{background:#7a1030;border-radius:3px;}
-.vrr-log .bang{color:#ff2d78;font-weight:700;}
-.vrr-log .click{color:#7ec850;}
-.vrr-log .win{color:#ffd75e;font-weight:700;}
-.vrr-log .sys{color:#8888a0;}
-.vrr-log .join{color:#00e5ff;}
-.vrr-cfg{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0;}
-.vrr-cfg label{display:flex;flex-direction:column;gap:4px;color:#8888a0;font-size:10px;letter-spacing:1px;}
-.vrr-cfg select{background:#0d0d16;color:#c8c8d8;border:1px solid #2a2a3a;border-radius:8px;padding:7px;font-family:inherit;}
-.vrr-row{display:flex;gap:8px;margin-top:10px;}
-.vrr-btn{flex:1;padding:11px;border-radius:10px;cursor:pointer;font-family:inherit;font-weight:700;letter-spacing:1px;border:1px solid #00e5ff66;background:#06161a;color:#00e5ff;}
-.vrr-btn.warn{border-color:#ffd75e66;background:#16140a;color:#ffd75e;}
-.vrr-btn.danger{border-color:#ff2d7866;background:#160a10;color:#ff2d78;}
-.vrr-btn:disabled{opacity:.4;cursor:not-allowed;}
-.vrr-stats{display:flex;gap:8px;margin:8px 0;}
-.vrr-stat{flex:1;text-align:center;border:1px solid #1c1c26;border-radius:10px;padding:8px;background:#0a0a10;}
-.vrr-stat b{display:block;color:#00e5ff;font-size:16px;}
-.vrr-stat span{color:#666680;font-size:9px;letter-spacing:1px;}
-.vrr-count{font-size:34px;font-weight:900;color:#ff2d78;text-align:center;text-shadow:0 0 18px rgba(255,45,120,.8);}
-.vrr-win{text-align:center;padding:10px 0;}
-.vrr-win .crown{font-size:44px;filter:drop-shadow(0 0 16px #ffd75e);}
-.vrr-win h3{color:#ffd75e;letter-spacing:2px;margin:6px 0;}
-.vrr-spark{position:absolute;width:6px;height:6px;border-radius:50%;pointer-events:none;animation:vrrFly 1.1s ease-out forwards;}
-@keyframes vrrFly{to{transform:translate(var(--dx),var(--dy)) scale(0);opacity:0;}}
-.vrr-note{color:#666680;font-size:10px;line-height:1.5;margin-top:8px;}
-#vrr-launch{position:fixed;right:14px;bottom:86px;z-index:9990;padding:10px 14px;border-radius:12px;border:1px solid #ff2d7888;background:linear-gradient(135deg,#160a10,#0b0b12);color:#ff2d78;font-weight:800;letter-spacing:2px;cursor:pointer;box-shadow:0 0 18px rgba(255,45,120,.35);font-family:var(--font-mono,monospace);}
-#vrr-launch:hover{filter:brightness(1.25);}
-#vrr-launch.live{animation:vrrPulse 1.2s infinite;}
-@keyframes vrrPulse{0%,100%{box-shadow:0 0 12px rgba(255,45,120,.35);}50%{box-shadow:0 0 26px rgba(255,45,120,.8);}}
+#vrr-scrim{--wood:#3b2416;--wood-d:#241608;--felt:#4a2020;--felt-d:#331414;--amber:#e8a33d;--amber-hi:#ffcf7a;--brass:#c9a227;--bone:#e8d9b5;--smoke:#9a8f7d;--ox:#b3261e;--ok:#6f8f5a;--info:#5a7d9a;--bg:#120d08;--surf:#1c140c;--over:#241a10;
+position:fixed;inset:0;z-index:9995;background:radial-gradient(ellipse at 50% 20%,rgba(232,163,61,.10),transparent 55%),rgba(8,5,3,.92);display:flex;align-items:center;justify-content:center;font-family:var(--font-mono,monospace);}
+#vrr-room{width:min(720px,96vw);height:min(92vh,860px);display:flex;flex-direction:column;background:linear-gradient(180deg,var(--over),var(--bg));border:1px solid #5a3a1e;border-radius:14px;box-shadow:0 30px 80px rgba(0,0,0,.8),inset 0 0 120px rgba(0,0,0,.6);overflow:hidden;position:relative;}
+#vrr-room.shake{animation:vrrShake .5s;}
+@keyframes vrrShake{0%,100%{transform:none;}15%{transform:translate(-7px,4px) rotate(-.5deg);}35%{transform:translate(6px,-5px) rotate(.4deg);}55%{transform:translate(-5px,3px);}75%{transform:translate(4px,-2px);}}
+.vrr-head{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid #4a2f18;background:linear-gradient(180deg,#2a1a10,#1c140c);}
+.vrr-head h1{flex:1;margin:0;font-family:Georgia,'Times New Roman',serif;font-size:17px;letter-spacing:3px;color:var(--bone);font-weight:700;text-shadow:0 2px 6px rgba(0,0,0,.8);}
+.vrr-head h1 small{display:block;font-family:var(--font-mono,monospace);font-size:9px;letter-spacing:2px;color:var(--smoke);font-weight:400;margin-top:2px;}
+.vrr-hbtn{background:#241a10;border:1px solid #5a3a1e;color:var(--amber);border-radius:8px;padding:6px 11px;cursor:pointer;font-size:14px;}
+.vrr-hbtn:hover{border-color:var(--brass);color:var(--amber-hi);}
+.vrr-scene{position:relative;flex:1;overflow:hidden;background:
+ repeating-linear-gradient(90deg,rgba(0,0,0,.22) 0 2px,transparent 2px 68px),
+ repeating-linear-gradient(0deg,rgba(255,255,255,.02) 0 1px,transparent 1px 9px),
+ linear-gradient(180deg,#1a1108,#241608 55%,#160e06);}
+.vrr-scene::after{content:"";position:absolute;inset:0;pointer-events:none;background:radial-gradient(ellipse at 50% 42%,transparent 30%,rgba(0,0,0,.72) 88%);}
+.vrr-grain{position:absolute;inset:0;pointer-events:none;opacity:.07;mix-blend-mode:overlay;background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='140' height='140'><filter id='g'><feTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2'/></filter><rect width='140' height='140' filter='url(%23g)'/></svg>");}
+.vrr-lamp{position:absolute;top:-6%;left:50%;transform:translateX(-50%);width:76%;height:64%;clip-path:polygon(50% 0,100% 100%,0 100%);background:linear-gradient(180deg,rgba(255,207,122,.30),rgba(232,163,61,.10) 55%,transparent 92%);filter:blur(7px);animation:vrrFlicker 4.2s infinite;pointer-events:none;}
+@keyframes vrrFlicker{0%,100%{opacity:.92;}12%{opacity:.78;}14%{opacity:.95;}46%{opacity:.84;}48%{opacity:1;}72%{opacity:.88;}}
+.vrr-lampcord{position:absolute;top:0;left:50%;width:2px;height:7%;background:#0a0704;transform:translateX(-50%);}
+.vrr-lampbulb{position:absolute;top:6%;left:50%;transform:translateX(-50%);width:26px;height:16px;border-radius:0 0 14px 14px;background:linear-gradient(180deg,#6b4a1e,#3a2810);box-shadow:0 6px 22px 6px rgba(255,207,122,.5);}
+.vrr-dust span{position:absolute;width:2px;height:2px;border-radius:50%;background:var(--amber-hi);opacity:.35;animation:vrrDust linear infinite;pointer-events:none;}
+@keyframes vrrDust{0%{transform:translate(0,0);opacity:0;}12%{opacity:.4;}88%{opacity:.3;}100%{transform:translate(var(--dx),var(--dy));opacity:0;}}
+.vrr-smoke i{position:absolute;width:180px;height:120px;border-radius:50%;background:radial-gradient(circle,rgba(200,190,170,.10),transparent 70%);filter:blur(16px);animation:vrrSmoke 17s ease-in-out infinite alternate;pointer-events:none;}
+@keyframes vrrSmoke{0%{transform:translate(0,0) scale(1);}50%{transform:translate(40px,-26px) scale(1.25);}100%{transform:translate(-30px,-48px) scale(.9);}}
+.vrr-table{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:min(56%,320px);aspect-ratio:1;border-radius:50%;background:radial-gradient(circle at 50% 38%,var(--felt),var(--felt-d) 74%);border:12px solid var(--wood);box-shadow:0 0 0 3px #1a0f06,0 18px 44px rgba(0,0,0,.75),inset 0 0 60px rgba(0,0,0,.65),inset 0 0 0 2px rgba(201,162,39,.25);}
+.vrr-table::before{content:"";position:absolute;inset:8%;border-radius:50%;border:1px dashed rgba(232,217,181,.14);}
+.vrr-prop{position:absolute;opacity:.85;pointer-events:none;}
+.vrr-gun{position:absolute;left:50%;top:50%;width:52%;aspect-ratio:1;transform:translate(-50%,-50%);pointer-events:none;}
+.vrr-gun svg{width:100%;height:100%;overflow:visible;filter:drop-shadow(0 6px 10px rgba(0,0,0,.7));}
+.vrr-gunrot{transition:transform 2.4s cubic-bezier(.16,.84,.28,1);transform-origin:50% 50%;}
+.vrr-flash{position:absolute;width:120px;height:120px;margin:-60px 0 0 -60px;border-radius:50%;background:radial-gradient(circle,rgba(255,244,214,.98),rgba(255,176,64,.85) 34%,rgba(179,38,30,.4) 62%,transparent 76%);opacity:0;pointer-events:none;transition:opacity .45s;}
+.vrr-flash.on{opacity:1;transition:opacity .02s;}
+.vrr-puff{position:absolute;width:70px;height:70px;margin:-35px 0 0 -35px;border-radius:50%;background:radial-gradient(circle,rgba(210,200,180,.5),transparent 70%);filter:blur(6px);pointer-events:none;animation:vrrPuff 1.1s ease-out forwards;}
+@keyframes vrrPuff{to{transform:translate(var(--px),var(--py)) scale(2.1);opacity:0;}}
+.vrr-seat{position:absolute;width:76px;margin:-38px 0 0 -38px;text-align:center;transition:opacity .4s,filter .4s;animation:vrrSit .5s cubic-bezier(.2,1.3,.4,1);}
+@keyframes vrrSit{from{transform:scale(.4);opacity:0;}to{transform:scale(1);opacity:1;}}
+.vrr-ava{width:56px;height:56px;margin:0 auto;border-radius:50%;border:3px solid #5a3a1e;background:linear-gradient(160deg,#3a2810,#241608);color:var(--bone);font-family:Georgia,serif;font-size:22px;display:flex;align-items:center;justify-content:center;overflow:hidden;box-shadow:0 6px 16px rgba(0,0,0,.7);position:relative;}
+.vrr-ava img{width:100%;height:100%;object-fit:cover;}
+.vrr-seat .nm{margin-top:4px;font-size:9px;letter-spacing:1px;color:var(--bone);background:rgba(18,13,8,.82);border:1px solid #4a2f18;border-radius:6px;padding:2px 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.vrr-seat.me .vrr-ava{border-color:var(--brass);}
+.vrr-seat.host .nm::after{content:" ★";color:var(--brass);}
+.vrr-seat.target .vrr-ava{border-color:var(--amber);box-shadow:0 0 0 4px rgba(232,163,61,.25),0 0 26px rgba(232,163,61,.65);animation:vrrTarget 1.1s infinite;}
+@keyframes vrrTarget{0%,100%{box-shadow:0 0 0 4px rgba(232,163,61,.22),0 0 20px rgba(232,163,61,.5);}50%{box-shadow:0 0 0 6px rgba(232,163,61,.34),0 0 34px rgba(255,207,122,.85);}}
+.vrr-seat.dead{filter:grayscale(1) brightness(.6);opacity:.55;}
+.vrr-seat.dead .vrr-ava{transform:rotate(8deg);}
+.vrr-seat.dead .vrr-ava::after{content:"✕";position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--ox);font-size:30px;font-weight:900;text-shadow:0 0 8px #000;}
+.vrr-seat.empty .vrr-ava{border-style:dashed;border-color:#4a2f18;background:transparent;color:#5a4a30;font-size:16px;box-shadow:none;}
+.vrr-seat.empty .nm{color:#5a4a30;border-color:#33220f;}
+.vrr-seat.winner .vrr-ava{border-color:var(--brass);box-shadow:0 0 0 5px rgba(201,162,39,.3),0 0 34px rgba(255,207,122,.8);}
+.vrr-crown{position:absolute;top:-16px;left:50%;transform:translateX(-50%);font-size:20px;filter:drop-shadow(0 0 8px rgba(255,207,122,.9));}
+.vrr-banner{position:absolute;top:10px;left:50%;transform:translateX(-50%);text-align:center;pointer-events:none;width:92%;}
+.vrr-banner .b1{font-family:Georgia,serif;font-size:15px;letter-spacing:2px;color:var(--bone);text-shadow:0 2px 8px #000;}
+.vrr-banner .b2{font-size:10px;letter-spacing:2px;color:var(--amber);margin-top:3px;}
+.vrr-banner .count{font-family:Georgia,serif;font-size:40px;color:var(--amber-hi);text-shadow:0 0 22px rgba(232,163,61,.7);}
+.vrr-log{position:absolute;bottom:8px;left:50%;transform:translateX(-50%);width:92%;display:flex;flex-direction:column;gap:2px;pointer-events:none;}
+.vrr-log div{font-size:9px;letter-spacing:.5px;color:var(--smoke);background:rgba(12,8,4,.66);border-left:2px solid #4a2f18;padding:2px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.vrr-log .bang{color:#e06a5a;border-color:var(--ox);}
+.vrr-log .click{color:#9db87e;border-color:var(--ok);}
+.vrr-log .win{color:var(--amber-hi);border-color:var(--brass);}
+.vrr-log .join{color:var(--bone);border-color:var(--brass);}
+.vrr-log .spin{color:var(--amber);border-color:var(--amber);}
+.vrr-foot{border-top:1px solid #4a2f18;background:linear-gradient(180deg,#1c140c,#160e06);padding:12px 14px;max-height:38%;overflow-y:auto;scrollbar-width:thin;scrollbar-color:#5a3a1e #160e06;}
+.vrr-foot::-webkit-scrollbar{width:8px;}
+.vrr-foot::-webkit-scrollbar-track{background:#160e06;}
+.vrr-foot::-webkit-scrollbar-thumb{background:linear-gradient(#6b4a1e,#3a2810);border-radius:4px;}
+.vrr-foot::-webkit-scrollbar-thumb:hover{background:var(--brass);}
+.vrr-cfg{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin-bottom:10px;}
+.vrr-cfg label{display:flex;flex-direction:column;gap:4px;font-size:9px;letter-spacing:1.5px;color:var(--smoke);}
+.vrr-cfg select{background:#241a10;color:var(--bone);border:1px solid #5a3a1e;border-radius:8px;padding:8px;font-family:inherit;font-size:12px;}
+.vrr-cfg select:focus{outline:none;border-color:var(--brass);}
+.vrr-row{display:flex;gap:8px;flex-wrap:wrap;}
+.vrr-btn{flex:1;min-width:120px;padding:12px;border-radius:10px;cursor:pointer;font-family:Georgia,serif;font-size:13px;letter-spacing:2px;border:1px solid #5a3a1e;background:linear-gradient(180deg,#3a2810,#241608);color:var(--bone);}
+.vrr-btn:hover{border-color:var(--brass);color:var(--amber-hi);}
+.vrr-btn.gold{border-color:var(--brass);background:linear-gradient(180deg,#6b4a1e,#3a2810);color:var(--amber-hi);font-weight:700;}
+.vrr-btn.danger{border-color:#6b2018;background:linear-gradient(180deg,#4a1810,#2a0e08);color:#e06a5a;}
+.vrr-btn:disabled{opacity:.45;cursor:not-allowed;}
+.vrr-trigger{width:100%;padding:16px;border-radius:12px;cursor:pointer;font-family:Georgia,serif;font-size:17px;font-weight:900;letter-spacing:4px;color:var(--bone);background:linear-gradient(180deg,#7a2418,#4a140c);border:2px solid var(--brass);box-shadow:0 6px 20px rgba(0,0,0,.6),inset 0 1px 0 rgba(255,207,122,.35);text-shadow:0 2px 4px #000;}
+.vrr-trigger:not(:disabled):hover{filter:brightness(1.2);}
+.vrr-trigger:not(:disabled):active{transform:translateY(2px);}
+.vrr-trigger:disabled{background:linear-gradient(180deg,#2a1a10,#1c140c);border-color:#4a2f18;color:#6b5a40;cursor:not-allowed;box-shadow:none;}
+.vrr-stats{display:flex;gap:8px;margin-bottom:10px;}
+.vrr-stat{flex:1;text-align:center;border:1px solid #4a2f18;border-radius:10px;padding:8px;background:#241a10;}
+.vrr-stat b{display:block;font-family:Georgia,serif;font-size:18px;color:var(--amber-hi);}
+.vrr-stat span{font-size:8px;letter-spacing:1.5px;color:var(--smoke);}
+.vrr-note{font-size:9px;line-height:1.6;color:#7a6a50;margin-top:8px;}
+.vrr-turnline{text-align:center;font-size:11px;letter-spacing:2px;color:var(--amber);margin-bottom:8px;}
+.vrr-ember{position:absolute;width:5px;height:5px;border-radius:50%;pointer-events:none;animation:vrrEmber 1.4s ease-out forwards;}
+@keyframes vrrEmber{to{transform:translate(var(--dx),var(--dy)) scale(0);opacity:0;}}
+#vrr-launch{position:fixed;right:14px;bottom:86px;z-index:9990;padding:11px 16px;border-radius:12px;border:1px solid var(--brass,#c9a227);background:linear-gradient(160deg,#3a2810,#1c140c);color:#e8d9b5;font-family:Georgia,serif;font-size:13px;letter-spacing:2px;cursor:pointer;box-shadow:0 8px 24px rgba(0,0,0,.6);}
+#vrr-launch:hover{color:#ffcf7a;border-color:#ffcf7a;}
+#vrr-launch.live{animation:vrrLive 1.4s infinite;}
+@keyframes vrrLive{0%,100%{box-shadow:0 8px 24px rgba(0,0,0,.6);}50%{box-shadow:0 8px 30px rgba(232,163,61,.55);}}
+.vrr-toast{position:fixed;top:18px;left:50%;transform:translateX(-50%);z-index:10002;background:linear-gradient(90deg,#3a2810,#1c140c);border:1px solid #c9a227;border-radius:12px;padding:10px 18px;color:#ffcf7a;font-family:Georgia,serif;font-size:13px;letter-spacing:1px;box-shadow:0 10px 30px rgba(0,0,0,.7);animation:vrrTin .4s;}
+@keyframes vrrTin{from{transform:translate(-50%,-26px);opacity:0;}to{transform:translate(-50%,0);opacity:1;}}
 `;
     document.head.appendChild(style);
 
-    // ---------- цилиндр ----------
-    function cylHtml(g) {
-        const rot = g ? (g.chamber * 60) : 0;
-        let chambers = '';
-        for (let i = 0; i < 6; i++) {
-            const a = (i * 60 - 90) * Math.PI / 180;
-            const x = 110 + 62 * Math.cos(a), y = 110 + 62 * Math.sin(a);
-            let cls = 'vrr-ch';
-            if (g && g.last && g.last.chamber === i) cls += g.last.hit ? ' hot' : ' spent';
-            chambers += '<circle class="' + cls + '" cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="20"/>';
-        }
-        return '<svg class="vrr-cyl" width="220" height="220" viewBox="0 0 220 220">' +
-            '<circle cx="110" cy="110" r="100" fill="#0d0d16" stroke="#ff2d78" stroke-width="3"/>' +
-            '<circle cx="110" cy="110" r="86" fill="none" stroke="#2a2a3a" stroke-width="1"/>' +
-            '<g class="rot" style="transform:rotate(' + rot + 'deg)">' + chambers + '</g>' +
-            '<circle cx="110" cy="110" r="16" fill="#101018" stroke="#00e5ff" stroke-width="2"/>' +
-            '<path d="M110 4 L118 22 L102 22 Z" fill="#ffd75e"/></svg>';
-    }
-    function sparks(arena) {
-        const colors = ['#ff2d78', '#00e5ff', '#ffd75e', '#7ec850', '#ff7a3c', '#c86bff'];
-        for (let i = 0; i < 42; i++) {
-            const s = document.createElement('span');
-            s.className = 'vrr-spark';
-            s.style.left = '50%'; s.style.top = '40%';
-            s.style.background = colors[i % colors.length];
-            s.style.setProperty('--dx', (Math.random() * 480 - 240) + 'px');
-            s.style.setProperty('--dy', (Math.random() * 420 - 210) + 'px');
-            arena.appendChild(s);
-            setTimeout(() => s.remove(), 1200);
-        }
-    }
+    // ---------- револьвер (вид сверху) ----------
+    const GUN_SVG = '<svg viewBox="0 0 200 200"><g class="vrr-gunrot" id="vrr-gunrot">' +
+        '<defs><linearGradient id="vrrSteel" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#8a8f96"/><stop offset=".5" stop-color="#565b63"/><stop offset="1" stop-color="#33373d"/></linearGradient>' +
+        '<linearGradient id="vrrWood" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6b4a1e"/><stop offset="1" stop-color="#3a2810"/></linearGradient></defs>' +
+        '<rect x="92" y="6" width="16" height="72" rx="4" fill="url(#vrrSteel)" stroke="#22262b" stroke-width="2"/>' +
+        '<rect x="88" y="4" width="24" height="10" rx="3" fill="#33373d" stroke="#c9a227" stroke-width="1.5"/>' +
+        '<rect x="96" y="14" width="8" height="60" fill="#22262b" opacity=".55"/>' +
+        '<circle cx="100" cy="100" r="34" fill="url(#vrrSteel)" stroke="#22262b" stroke-width="3"/>' +
+        '<circle cx="100" cy="100" r="26" fill="none" stroke="#c9a227" stroke-width="1.5" opacity=".8"/>' +
+        [0, 1, 2, 3, 4, 5].map(i => { const a = (i * 60 - 90) * Math.PI / 180; return '<circle cx="' + (100 + 18 * Math.cos(a)).toFixed(1) + '" cy="' + (100 + 18 * Math.sin(a)).toFixed(1) + '" r="6.5" fill="#1c1f24" stroke="#8a8f96" stroke-width="1.5"/>'; }).join('') +
+        '<circle cx="100" cy="100" r="6" fill="#c9a227" stroke="#22262b" stroke-width="2"/>' +
+        '<path d="M84 128 Q78 168 92 186 L116 186 Q126 164 118 128 Z" fill="url(#vrrWood)" stroke="#22262b" stroke-width="2.5"/>' +
+        '<path d="M92 140 Q100 150 110 140" fill="none" stroke="#c9a227" stroke-width="1.5" opacity=".7"/>' +
+        '<rect x="94" y="126" width="12" height="14" rx="3" fill="#33373d"/>' +
+        '<path d="M100 132 Q112 140 108 152" fill="none" stroke="#565b63" stroke-width="4"/>' +
+        '</g></svg>';
 
-    // ---------- рендер ----------
-    function playersHtml(g) {
-        const turnUid = g.state === 'play' ? g.order[g.turn] : null;
-        return '<div class="vrr-players">' + g.players.map(p =>
-            '<span class="vrr-p' + (p.uid === turnUid ? ' turn' : '') + (p.alive ? '' : ' dead') + (p.uid === me().uid ? ' me' : '') + '">' +
-            (p.alive ? '● ' : '✕ ') + p.nick + '</span>').join('') + '</div>';
+    // ---------- сцена ----------
+    function seatPos(i) {
+        const a = (i * (360 / SEATS) - 90) * Math.PI / 180;
+        return { left: 50 + 40 * Math.cos(a), top: 50 + 39 * Math.sin(a), deg: i * (360 / SEATS) };
     }
-    function logHtml(g) {
-        return '<div class="vrr-log" id="vrr-log">' + g.log.map(l => '<div class="' + l.kind + '">' + l.text + '</div>').join('') + '</div>';
-    }
-    function bodyHtml() {
-        const g = G && G.channelId === chan() ? G : null;
-        if (!g || g.state === 'done') {
-            const s = (window.VXAch && window.VXAch.myStats()) || { games: 0, wins: 0, clicks: 0 };
-            let h = '<div class="vrr-stats">' +
-                '<div class="vrr-stat"><b>' + s.games + '</b><span>МАТЧЕЙ</span></div>' +
-                '<div class="vrr-stat"><b>' + s.wins + '</b><span>ПОБЕД</span></div>' +
-                '<div class="vrr-stat"><b>' + s.clicks + '</b><span>ЩЕЛЧКОВ</span></div></div>';
-            if (g && g.state === 'done' && g.winner) {
-                const w = g.players.find(p => p.uid === g.winner);
-                h += '<div class="vrr-win"><div class="crown">👑</div><h3>' + (w ? w.nick : '?') + ' — ПОСЛЕДНИЙ ГЕРОЙ</h3></div>' + logHtml(g);
+    function seatHtml(g) {
+        let h = '';
+        for (let i = 0; i < SEATS; i++) {
+            const pos = seatPos(i);
+            const p = g && g.players[i];
+            if (!p) {
+                if (g && g.state !== 'lobby') continue;
+                h += '<div class="vrr-seat empty" style="left:' + pos.left + '%;top:' + pos.top + '%"><div class="vrr-ava">+</div><div class="nm">место ' + (i + 1) + '</div></div>';
+                continue;
             }
-            h += '<div class="vrr-cfg">' +
-                '<label>ПУЛЬ В БАРАБАНЕ<select id="vrr-c-b"><option value="1">1</option><option value="2">2</option></select></label>' +
-                '<label>РЕЖИМ<select id="vrr-c-m"><option value="seq">каморы по кругу</option><option value="spin">крутить каждый ход</option></select></label>' +
-                '<label>ПРИЁМ УЗЛОВ<select id="vrr-c-j"><option value="10">10 сек</option><option value="20" selected>20 сек</option><option value="30">30 сек</option></select></label>' +
-                '<label>ТАЙМАУТ ХОДА<select id="vrr-c-t"><option value="15">15 сек</option><option value="20" selected>20 сек</option><option value="30">30 сек</option><option value="0">без таймаута</option></select></label></div>' +
-                '<div class="vrr-row"><button class="vrr-btn" data-act="start">🎲 ЗАПУСТИТЬ ИВЕНТ</button>' +
-                '<button class="vrr-btn warn" data-act="ach">🏅 ДОСТИЖЕНИЯ</button></div>' +
-                (g && g.state === 'done' && g.host === me().uid ? '<div class="vrr-row"><button class="vrr-btn" data-act="rematch">РЕВАНШ</button></div>' : '') +
-                '<div class="vrr-note">Виртуальная игра на выбывание: «БАХ» означает вылет из раунда и mute-статус в ивенте. Ставки — только очки и достижения. Ивент видят все узлы текущего канала; ведущий — ты.</div>';
+            const av = avatars()[p.uid];
+            const cls = ['vrr-seat'];
+            if (p.uid === me().uid) cls.push('me');
+            if (p.uid === g.host) cls.push('host');
+            if (!p.alive) cls.push('dead');
+            if (g.state === 'play' && g.target === p.uid) cls.push('target');
+            if (g.state === 'done' && g.winner === p.uid) cls.push('winner');
+            h += '<div class="' + cls.join(' ') + '" style="left:' + pos.left + '%;top:' + pos.top + '%">' +
+                (g.state === 'done' && g.winner === p.uid ? '<span class="vrr-crown">👑</span>' : '') +
+                '<div class="vrr-ava">' + (av ? '<img src="' + av + '" alt="">' : (p.nick || '?').charAt(0).toUpperCase()) + '</div>' +
+                '<div class="nm">' + p.nick + '</div></div>';
+        }
+        return h;
+    }
+    function bannerHtml(g) {
+        if (!g) return '<div class="b1">КОМНАТА ПУСТА</div><div class="b2">ЗАПУСТИ ИВЕНТ — СЯДЕШЬ ЗА СТОЛ ПЕРВЫМ</div>';
+        if (g.state === 'lobby') return '<div class="count" id="vrr-count">--</div><div class="b2">ПРИЁМ ЗА СТОЛ · МЕСТ: ' + g.players.length + '/' + SEATS + '</div>';
+        if (g.state === 'play') {
+            const tp = g.players.find(p => p.uid === g.target);
+            if (!spun) return '<div class="b1">РЕВОЛЬВЕР КРУТИТСЯ…</div><div class="b2">СУДЬБА ВЫБИРАЕТ ЖЕРТВУ</div>';
+            return '<div class="b1">' + (g.target === me().uid ? 'ОН СМОТРИТ НА ТЕБЯ' : 'ОН СМОТРИТ НА ' + (tp ? tp.nick.toUpperCase() : '?')) + '</div>' +
+                '<div class="b2">' + (g.target === me().uid ? 'ЖМИ КУРОК, ПОКА ОН НЕ ОСТЫЛ' : 'ЖДЁМ ВЫСТРЕЛА ИЛИ ЩЕЛЧКА') + (g.turnEnds ? ' · <span id="vrr-turn">--</span>' : '') + '</div>';
+        }
+        if (g.winner) { const w = g.players.find(p => p.uid === g.winner); return '<div class="b1">' + (w ? w.nick.toUpperCase() : '?') + ' — ПОСЛЕДНИЙ ЗА СТОЛОМ</div><div class="b2">СТАВКИ ЗАБРАНЫ · КОМНАТА ЗАКРЫТА</div>'; }
+        return '<div class="b1">ИГРА ОСТАНОВЛЕНА</div><div class="b2">РЕВОЛЬВЕР УБРАН СО СТОЛА</div>';
+    }
+    function footHtml(g) {
+        const s = myRec().stats;
+        if (!g || g.state === 'done') {
+            let h = '<div class="vrr-stats">' +
+                '<div class="vrr-stat"><b>' + s.games + '</b><span>ИГР</span></div>' +
+                '<div class="vrr-stat"><b>' + s.wins + '</b><span>ПОБЕД</span></div>' +
+                '<div class="vrr-stat"><b>' + s.clicks + '</b><span>ЩЕЛЧКОВ</span></div>' +
+                '<div class="vrr-stat"><b>' + s.deaths + '</b><span>ВЫБЫЛ</span></div></div>' +
+                '<div class="vrr-cfg">' +
+                '<label>ПАТРОНОВ В БАРАБАНЕ<select id="vrr-c-b"><option value="1">один</option><option value="2">два</option></select></label>' +
+                '<label>ПРИЁМ ЗА СТОЛ<select id="vrr-c-j"><option value="10">10 сек</option><option value="20" selected>20 сек</option><option value="30">30 сек</option></select></label>' +
+                '<label>ТАЙМАУТ КУРКА<select id="vrr-c-t"><option value="15">15 сек</option><option value="20" selected>20 сек</option><option value="30">30 сек</option><option value="0">без таймаута</option></select></label>' +
+                '<label>ТЕМП ВРАЩЕНИЯ<select id="vrr-c-s"><option value="3.2">медленно</option><option value="2.4" selected>обычно</option><option value="1.6">быстро</option></select></label></div>' +
+                '<div class="vrr-row"><button class="vrr-btn gold" data-act="start">ЗАПУСТИТЬ ИВЕНТ</button>' +
+                '<button class="vrr-btn" data-act="ach">ДОСТИЖЕНИЯ</button>' +
+                (g && g.state === 'done' && g.host === me().uid ? '<button class="vrr-btn gold" data-act="rematch">РЕВАНШ</button>' : '') + '</div>' +
+                '<div class="vrr-note">Виртуальная игра на выбывание: «БАХ» — это вылет из-за стола и mute в ивенте, не более. Револьвер сам выбирает, на кого смотреть; нажать курок может только избранный. Ставки — очки и достижения.</div>';
             return h;
         }
         if (g.state === 'lobby') {
-            return '<div class="vrr-count" id="vrr-count">--</div>' +
-                '<div class="vrr-turnline">ПРИЁМ УЗЛОВ НА АРЕНУ · канал ' + g.channelId + '</div>' +
-                playersHtml(g) + logHtml(g) +
-                '<div class="vrr-row">' +
-                (rr_player_me(g) ? '<button class="vrr-btn danger" data-act="leave">ПОКИНУТЬ</button>' : '<button class="vrr-btn" data-act="join">ВОЙТИ НА АРЕНУ</button>') +
-                (g.host === me().uid ? '<button class="vrr-btn warn" data-act="force">СТАРТ СЕЙЧАС</button><button class="vrr-btn danger" data-act="abort">ОТМЕНА</button>' : '') +
-                '</div>';
+            const mine = g.players.some(p => p.uid === me().uid);
+            return '<div class="vrr-row">' +
+                (mine ? '<button class="vrr-btn danger" data-act="leave">ВСТАТЬ ИЗ-ЗА СТОЛА</button>' : '<button class="vrr-btn gold" data-act="join">СЕСТЬ ЗА СТОЛ</button>') +
+                (g.host === me().uid ? '<button class="vrr-btn gold" data-act="force"' + (g.players.length < 2 ? ' disabled' : '') + '>НАЧАТЬ СЕЙЧАС</button><button class="vrr-btn danger" data-act="abort">ОТМЕНА</button>' : '') +
+                '</div><div class="vrr-note">Каждый севший занимает своё место у стола. Револьвер ждёт на сукне.</div>';
         }
-        const myTurn = g.order[g.turn] === me().uid;
-        const myP = rr_player_me(g);
-        const tension = g.cfg.mode === 'seq' ? Math.round((g.chamber / 6) * 100) : 17 * g.cfg.bullets;
-        return cylHtml(g) +
-            '<div class="vrr-turnline">' + (myTurn ? '⚠ ТВОЙ ХОД — ЖМИ КУРОК' : 'ХОД: ' + (g.players.find(p => p.uid === g.order[g.turn]) || {}).nick) +
-            (g.turnEnds ? ' · <span id="vrr-turnleft">--</span>' : '') + '</div>' +
-            '<div class="vrr-note" style="text-align:center;margin:0 0 8px;">НАПРЯЖЕНИЕ БАРАБАНА: ' + tension + '%</div>' +
-            playersHtml(g) +
-            '<button class="vrr-pull" data-act="pull"' + (myTurn && myP && myP.alive ? '' : ' disabled') + '>' + (myP && !myP.alive ? 'ТЫ ВЫБЫЛ — НАБЛЮДАЙ' : myTurn ? '🔫 СПУСТИТЬ КУРОК' : 'ЖДЁМ ХОДА…') + '</button>' +
-            '<div class="vrr-row">' + (myP && myP.alive ? '<button class="vrr-btn danger" data-act="leave">СБЕЖАТЬ (засчитается вылет)</button>' : '') +
-            (g.host === me().uid ? '<button class="vrr-btn danger" data-act="abort">ОСТАНОВИТЬ ИВЕНТ</button>' : '') + '</div>' +
-            logHtml(g);
+        const myP = g.players.find(p => p.uid === me().uid);
+        const myTurn = g.target === me().uid && spun && myP && myP.alive;
+        return '<div class="vrr-turnline">' + (myTurn ? 'ТВОЙ КУРОК' : spun ? 'КУРОК У ' + ((g.players.find(p => p.uid === g.target) || {}).nick || '?').toUpperCase() : 'БАРАБАН КРУТИТСЯ…') + '</div>' +
+            '<button class="vrr-trigger" data-act="pull"' + (myTurn ? '' : ' disabled') + '>' + (myP && !myP.alive ? 'ТЫ ВЫБЫЛ — СМОТРИ' : myTurn ? 'СПУСТИТЬ КУРОК' : spun ? 'ЖДЁМ…' : '…') + '</button>' +
+            '<div class="vrr-row" style="margin-top:8px;">' +
+            (myP && myP.alive ? '<button class="vrr-btn danger" data-act="leave">УЙТИ (ЗАСЧИТАЕТСЯ ВЫЛЕТ)</button>' : '') +
+            (g.host === me().uid ? '<button class="vrr-btn danger" data-act="abort">ОСТАНОВИТЬ</button>' : '') + '</div>';
     }
-    function rr_player_me(g) { return g.players.find(p => p.uid === me().uid); }
     function render() {
         if (!panel) return;
-        panel.querySelector('#vrr-body').innerHTML = bodyHtml();
-        const lg = panel.querySelector('#vrr-log');
-        if (lg) lg.scrollTop = lg.scrollHeight;
-        const sndBtn = panel.querySelector('#vrr-snd');
-        sndBtn.textContent = Snd.on ? '🔊' : '🔇';
-        const launch = document.getElementById('vrr-launch');
-        if (launch) launch.classList.toggle('live', !!(G && G.channelId === chan() && G.state !== 'done'));
+        const g = G && (G.channelId === chan() || G.players.some(p => p.uid === me().uid)) ? G : null;
+        panel.querySelector('#vrr-banner').innerHTML = bannerHtml(g);
+        panel.querySelector('#vrr-seats').innerHTML = seatHtml(g);
+        panel.querySelector('#vrr-foot').innerHTML = footHtml(g);
+        panel.querySelector('#vrr-log').innerHTML = g ? g.log.slice(-3).map(l => '<div class="' + l.kind + '">' + l.text + '</div>').join('') : '';
+        panel.querySelector('#vrr-snd').textContent = Snd.on ? '🔊' : '🔇';
+        const lb = document.getElementById('vrr-launch');
+        if (lb) lb.classList.toggle('live', !!(G && G.state !== 'done' && (G.channelId === chan() || G.players.some(p => p.uid === me().uid))));
+    }
+
+    // ---------- вращение и выстрел ----------
+    function gunEl() { return panel ? panel.querySelector('#vrr-gunrot') : null; }
+    function doSpin(g) {
+        const el = gunEl();
+        if (!el) return;
+        spun = false;
+        clearTimeout(spinTO); clearInterval(ratchetIV);
+        const idx = g.players.findIndex(p => p.uid === g.target);
+        const want = idx >= 0 ? seatPos(idx).deg : 0;
+        const cur = ((rot % 360) + 360) % 360;
+        const delta = ((want - cur) + 360) % 360;
+        rot += 720 + delta;
+        el.style.transitionDuration = g.cfg.spin + 's';
+        el.style.transform = 'rotate(' + rot + 'deg)';
+        let n = 0;
+        ratchetIV = setInterval(() => { Snd.tick(); if (++n > 40) clearInterval(ratchetIV); }, Math.max(50, g.cfg.spin * 1000 / 34));
+        spinTO = setTimeout(() => { clearInterval(ratchetIV); spun = true; render(); }, g.cfg.spin * 1000 + 80);
+        render();
+    }
+    function tipXY() {
+        const scene = panel.querySelector('.vrr-scene');
+        const r = scene.getBoundingClientRect();
+        const table = Math.min(r.width * 0.56, 320);
+        const rad = (rot - 90) * Math.PI / 180;
+        const dist = table * 0.30;
+        return { x: r.width / 2 + dist * Math.cos(rad), y: r.height / 2 + dist * Math.sin(rad) };
+    }
+    function resultFX(hit) {
+        const scene = panel.querySelector('.vrr-scene');
+        const t = tipXY();
+        if (hit) {
+            Snd.bang();
+            const f = panel.querySelector('#vrr-flash');
+            f.style.left = t.x + 'px'; f.style.top = t.y + 'px';
+            f.classList.add('on');
+            panel.querySelector('#vrr-room').classList.add('shake');
+            setTimeout(() => { f.classList.remove('on'); panel.querySelector('#vrr-room').classList.remove('shake'); }, 460);
+        } else {
+            Snd.click();
+        }
+        const p = document.createElement('div');
+        p.className = 'vrr-puff';
+        p.style.left = t.x + 'px'; p.style.top = t.y + 'px';
+        p.style.setProperty('--px', (Math.random() * 60 - 30) + 'px');
+        p.style.setProperty('--py', (-40 - Math.random() * 40) + 'px');
+        scene.appendChild(p);
+        setTimeout(() => p.remove(), 1200);
+    }
+    function winFX() {
+        Snd.win();
+        const scene = panel.querySelector('.vrr-scene');
+        const colors = ['#e8a33d', '#ffcf7a', '#c9a227', '#b3261e', '#e8d9b5', '#6f8f5a'];
+        for (let i = 0; i < 40; i++) {
+            const s = document.createElement('span');
+            s.className = 'vrr-ember';
+            s.style.left = '50%'; s.style.top = '50%';
+            s.style.background = colors[i % colors.length];
+            s.style.setProperty('--dx', (Math.random() * 520 - 260) + 'px');
+            s.style.setProperty('--dy', (Math.random() * 460 - 230) + 'px');
+            scene.appendChild(s);
+            setTimeout(() => s.remove(), 1500);
+        }
+    }
+    function grantToast(ids) {
+        if (window.VXAch) return;
+        (ids || []).forEach((id, i) => setTimeout(() => {
+            const t = document.createElement('div');
+            t.className = 'vrr-toast';
+            t.textContent = '🏅 ' + (ACH_NAMES[id] || id);
+            document.body.appendChild(t);
+            setTimeout(() => t.remove(), 3400);
+        }, i * 650));
+    }
+
+    // ---------- панель ----------
+    function buildDust() {
+        let h = '';
+        for (let i = 0; i < 16; i++) {
+            h += '<span style="left:' + (30 + Math.random() * 40) + '%;top:' + (12 + Math.random() * 40) + '%;--dx:' + (Math.random() * 80 - 40) + 'px;--dy:' + (60 + Math.random() * 90) + 'px;animation-duration:' + (7 + Math.random() * 8) + 's;animation-delay:-' + (Math.random() * 8) + 's"></span>';
+        }
+        return h;
     }
     function openPanel() {
         Snd.unlock();
-        if (panel) { panel.remove(); panel = null; stopTick(); return; }
+        if (panel) { closePanel(); return; }
         panel = document.createElement('div');
         panel.id = 'vrr-scrim';
-        panel.innerHTML = '<div id="vrr-arena"><div id="vrr-flash"></div>' +
-            '<div class="vrr-head"><span class="vrr-title">🎲 РУССКАЯ РУЛЕТКА · ИВЕНТ</span>' +
-            '<button class="vrr-hbtn" id="vrr-snd" title="звук">🔊</button>' +
-            '<button class="vrr-hbtn" data-act="close">✕</button></div>' +
-            '<div class="vrr-body" id="vrr-body"></div></div>';
+        panel.innerHTML = '<div id="vrr-room">' +
+            '<div class="vrr-head"><h1>КОМНАТА №' + (chan() || '—').toString().slice(-4).toUpperCase() + '<small>РУССКАЯ РУЛЕТКА · СТАВКИ: ОЧКИ И ДОСТИЖЕНИЯ</small></h1>' +
+            '<button class="vrr-hbtn" id="vrr-snd" title="звук комнаты">🔊</button>' +
+            '<button class="vrr-hbtn" data-act="close" title="выйти из комнаты">✕</button></div>' +
+            '<div class="vrr-scene">' +
+            '<div class="vrr-lampcord"></div><div class="vrr-lamp"></div><div class="vrr-lampbulb"></div>' +
+            '<div class="vrr-smoke"><i style="left:16%;top:30%;"></i><i style="left:58%;top:22%;animation-delay:-6s;"></i><i style="left:38%;top:52%;animation-delay:-11s;"></i></div>' +
+            '<div class="vrr-dust">' + buildDust() + '</div>' +
+            '<div class="vrr-table">' +
+            '<svg class="vrr-prop" style="left:12%;top:16%;width:34px;" viewBox="0 0 40 56"><rect x="2" y="2" width="26" height="38" rx="3" fill="#e8d9b5" stroke="#3a2810" transform="rotate(-8 15 20)"/><rect x="12" y="14" width="26" height="38" rx="3" fill="#d9c9a5" stroke="#3a2810" transform="rotate(6 25 33)"/><text x="18" y="34" font-size="14" fill="#7a2418" transform="rotate(6 25 33)">A</text></svg>' +
+            '<svg class="vrr-prop" style="right:12%;bottom:14%;width:26px;" viewBox="0 0 30 40"><path d="M4 4 L26 4 L22 36 L8 36 Z" fill="rgba(232,163,61,.35)" stroke="#c9a227" stroke-width="1.5"/><rect x="8" y="20" width="14" height="14" fill="rgba(179,38,30,.5)"/></svg>' +
+            '<div class="vrr-gun">' + GUN_SVG + '</div>' +
+            '</div>' +
+            '<div id="vrr-seats" style="position:absolute;inset:0;"></div>' +
+            '<div class="vrr-flash" id="vrr-flash"></div>' +
+            '<div class="vrr-banner" id="vrr-banner"></div>' +
+            '<div class="vrr-log" id="vrr-log"></div>' +
+            '<div class="vrr-grain"></div>' +
+            '</div>' +
+            '<div class="vrr-foot" id="vrr-foot"></div></div>';
         document.body.appendChild(panel);
+        seenSpin = -1; spun = true; rot = 0;
         render();
-        startTick();
+        Snd.startAmb();
         VXApp.Network.transmit({ type: 'rr_req', channelId: chan() });
+        VXApp.Network.transmit({ type: 'ach_req' });
         panel.addEventListener('click', e => {
+            if (e.target === panel) { closePanel(); return; }
             const el = e.target.closest('[data-act]');
             if (!el) return;
-            const act = el.dataset.act;
             Snd.unlock();
-            if (act === 'close') { panel.remove(); panel = null; stopTick(); return; }
+            const act = el.dataset.act;
+            if (act === 'close') { closePanel(); return; }
             if (act === 'start' || act === 'rematch') {
                 const cfg = act === 'rematch' && G ? G.cfg : {
                     bullets: parseInt(panel.querySelector('#vrr-c-b').value, 10),
-                    mode: panel.querySelector('#vrr-c-m').value,
                     join: parseInt(panel.querySelector('#vrr-c-j').value, 10),
-                    turn: parseInt(panel.querySelector('#vrr-c-t').value, 10)
+                    turn: parseInt(panel.querySelector('#vrr-c-t').value, 10),
+                    spin: parseFloat(panel.querySelector('#vrr-c-s').value)
                 };
                 VXApp.Network.transmit({ type: 'rr_start', channelId: chan(), cfg: cfg });
             }
-            else if (act === 'join') VXApp.Network.transmit({ type: 'rr_join', channelId: chan() });
+            else if (act === 'join') { Snd.join(); VXApp.Network.transmit({ type: 'rr_join', channelId: chan() }); }
             else if (act === 'leave') VXApp.Network.transmit({ type: 'rr_leave', channelId: chan() });
             else if (act === 'pull') VXApp.Network.transmit({ type: 'rr_pull', channelId: chan() });
+            else if (act === 'force') VXApp.Network.transmit({ type: 'rr_force', channelId: chan() });
             else if (act === 'abort') VXApp.Network.transmit({ type: 'rr_abort', channelId: chan() });
-            else if (act === 'force') { VXApp.Network.transmit({ type: 'rr_leave', channelId: chan() }); VXApp.Network.transmit({ type: 'rr_join', channelId: chan() }); VXApp.Network.transmit({ type: 'rr_start', channelId: chan(), cfg: G ? G.cfg : {} }); }
-            else if (act === 'ach') { if (window.VXAch) window.VXAch.open(); }
+            else if (act === 'ach') { if (window.VXAch) window.VXAch.open(); else VXApp.UI.showToast('Достижения: ' + (myRec().unlocked.map(id => ACH_NAMES[id] || id).join(', ') || 'пока пусто'), 'info'); }
         });
-        panel.querySelector('#vrr-snd').onclick = () => {
-            Snd.on = !Snd.on;
-            localStorage.setItem(LS_SND, Snd.on ? '1' : '0');
-            render();
-        };
-        panel.addEventListener('click', e => { if (e.target === panel) { panel.remove(); panel = null; stopTick(); } });
-    }
-
-    // ---------- таймеры обратного отсчёта ----------
-    function startTick() {
-        stopTick();
-        tickTimer = setInterval(() => {
+        panel.querySelector('#vrr-snd').onclick = () => { Snd.setOn(!Snd.on); render(); };
+        clearInterval(tickIV);
+        tickIV = setInterval(() => {
             if (!panel || !G) return;
             const c = panel.querySelector('#vrr-count');
-            if (c && G.state === 'lobby') {
-                const left = Math.max(0, Math.ceil((G.joinEnds - Date.now()) / 1000));
-                c.textContent = left + 'с';
-                if (left <= 3 && left > 0) Snd.tick();
-            }
-            const t = panel.querySelector('#vrr-turnleft');
+            if (c && G.state === 'lobby') c.textContent = Math.max(0, Math.ceil((G.joinEnds - Date.now()) / 1000)) + 'с';
+            const t = panel.querySelector('#vrr-turn');
             if (t && G.state === 'play' && G.turnEnds) {
                 const left = Math.max(0, Math.ceil((G.turnEnds - Date.now()) / 1000));
                 t.textContent = left + 'с';
-                if (left <= 3 && left > 0 && G.order[G.turn] === me().uid) Snd.tick();
+                if (left <= 3 && left > 0 && G.target === me().uid) Snd.tick();
             }
-        }, 250);
+        }, 220);
     }
-    function stopTick() { if (tickTimer) { clearInterval(tickTimer); tickTimer = null; } }
+    function closePanel() {
+        if (!panel) return;
+        panel.remove(); panel = null;
+        clearInterval(tickIV); tickIV = null;
+        clearTimeout(spinTO); clearInterval(ratchetIV);
+        Snd.stopAmb();
+    }
 
     // ---------- сеть ----------
     function onWs(ev) {
         let d; try { d = JSON.parse(ev.data); } catch (e) { return; }
         if (!d) return;
-        if (d.type === 'rr_state' && d.game) {
-            const prev = G;
-            G = d.game;
-            if (G.channelId !== chan() && !(rr_player_me(G))) { render(); return; }
-            if (G.last && (!prev || !prev.last || prev.last.t !== G.last.t)) {
-                if (G.last.hit) {
-                    Snd.bang();
-                    lastBang = Date.now();
-                    if (panel) {
-                        const arena = panel.querySelector('#vrr-arena'), fl = panel.querySelector('#vrr-flash');
-                        arena.classList.add('shake'); fl.classList.add('on');
-                        setTimeout(() => { arena.classList.remove('shake'); fl.classList.remove('on'); }, 480);
-                    }
-                    if (G.last.uid === me().uid) {
-                        try { window.VXVoice && window.VXVoice.setMuted && window.VXVoice.setMuted(true); } catch (e) {}
-                        VXApp.UI.showToast('💥 БАХ! Ты выбыл из раунда. Микрофон ивента заглушен.', 'error');
-                    }
-                } else {
-                    Snd.click();
-                }
+        if (d.type === 'ach_list' && d.uid === me().uid) { achCache[d.uid] = d.record; if (panel) render(); return; }
+        if (d.type === 'ach_grant' && d.uid === me().uid) { achCache[d.uid] = d.record; grantToast(d.ids); if (panel) render(); return; }
+        if (d.type !== 'rr_state' || !d.game) return;
+        const prev = G;
+        G = d.game;
+        const involved = G.channelId === chan() || G.players.some(p => p.uid === me().uid);
+        if (!involved) { if (panel) render(); return; }
+        if (G.state === 'play' && G.spinSeq !== seenSpin) { seenSpin = G.spinSeq; if (panel) doSpin(G); }
+        if (G.last && G.last.t !== lastResultT) {
+            lastResultT = G.last.t;
+            if (panel) resultFX(G.last.hit);
+            if (G.last.hit && G.last.uid === me().uid) {
+                try { window.VXVoice && window.VXVoice.setMuted && window.VXVoice.setMuted(true); } catch (e) {}
+                VXApp.UI.showToast('💥 БАХ! Ты выбыл из-за стола. Микрофон ивента заглушен.', 'error');
             }
-            if (G.state === 'done' && prev && prev.state === 'play' && G.winner) {
-                Snd.win();
-                if (panel) sparks(panel.querySelector('#vrr-arena'));
-                if (G.winner === me().uid) {
-                    try { window.VXVoice && window.VXVoice.setMuted && window.VXVoice.setMuted(false); } catch (e) {}
-                    VXApp.UI.showToast('👑 ПОБЕДА! Ты последний герой арены.', 'info');
-                }
-            }
-            if (G.state === 'done') {
-                try { window.VXVoice && window.VXVoice.setMuted && window.VXVoice.setMuted(false); } catch (e) {}
-            }
-            render();
         }
+        if (G.state === 'done') {
+            try { window.VXVoice && window.VXVoice.setMuted && window.VXVoice.setMuted(false); } catch (e) {}
+            const key = G.channelId + ':' + (G.winner || 'none') + ':' + G.token;
+            if (G.winner && key !== lastWinKey) {
+                lastWinKey = key;
+                if (panel) winFX();
+                if (G.winner === me().uid) VXApp.UI.showToast('👑 ПОБЕДА! Ты последний за столом.', 'info');
+            }
+            spun = true;
+        }
+        if (prev && prev.state === 'lobby' && G.state === 'play' && panel) Snd.join();
+        if (panel) render();
     }
     const origConnect = VXNetwork.prototype.connect;
     VXNetwork.prototype.connect = function (url) {
@@ -294,12 +439,15 @@
         const s = VXState.network.socket;
         if (s) {
             s.addEventListener('message', onWs);
-            s.addEventListener('open', () => setTimeout(() => VXApp.Network.transmit({ type: 'rr_req', channelId: chan() }), 2600));
+            s.addEventListener('open', () => setTimeout(() => {
+                VXApp.Network.transmit({ type: 'rr_req', channelId: chan() });
+                VXApp.Network.transmit({ type: 'ach_req' });
+            }, 2600));
         }
         return r;
     };
 
-    // ---------- кнопка запуска ----------
+    // ---------- вход ----------
     function inject() {
         if (document.getElementById('vrr-launch')) return;
         const b = document.createElement('button');
