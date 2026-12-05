@@ -1,7 +1,8 @@
-// ===================== VDEX VOICE · SUBCHANNELS v2 =====================
-// Тот же движок (vc_join/vc_offer/vc_answer/vc_ice/vc_state), но вход — через
-// голосовой подканал под каждым каналом слева. Кнопки-наушников в панели больше нет.
-// <script src="vx-voice.js" defer></script> (после vx-commands.js, если он подключён)
+// ===================== VDEX VOICE · SUBCHANNELS v3 =====================
+// Голосовой подканал живёт ПОД каналом слева и раскрывается сам, когда ты в чате канала.
+// Все цвета берутся из темы пользователя (--vx-primary / --vx-primary-dim / --panel-color).
+// Значка наушников в левой панели нет. Соединение: directed-сигналы + perfect-negotiation + autoplay-fix.
+// <script src="vx-voice.js" defer></script>
 (function () {
     const ICE = {
         iceServers: [
@@ -17,85 +18,101 @@
     const DEFAULT_ROOMS = ['VOICE_LOUNGE', 'DEV_TALK'];
     const LS_VOL = 'vx_vc_vol', LS_DEAF = 'vx_vc_deaf';
     const VC = {
-        room: null, pcs: {}, senders: {}, remote: {}, roster: {},
+        room: null, pcs: {}, senders: {}, remote: {}, roster: {}, making: {}, linked: {},
         local: null, camStream: null, screenStream: null,
         micOn: true, camOn: false, screenOn: false,
         vol: parseFloat(localStorage.getItem(LS_VOL) || '1'),
         deafened: localStorage.getItem(LS_DEAF) === '1'
     };
-    const PRES = {};                 // room -> uid -> {nick, mic, last}
-    const openSet = new Set();       // раскрытые каналы слева
-    let pingIV = null, pruneIV = null, decoT = null;
+    const PRES = {};
+    const openSet = new Set();
+    let pingIV = null, pruneIV = null, decoT = null, modal = null;
 
     const style = document.createElement('style');
     style.textContent = `
+/* ---------- раскладка: подканал СТРОГО ПОД каналом ---------- */
+.channel-wrapper.vcv-host{display:flex !important;flex-direction:column !important;align-items:stretch !important;}
+.channel-wrapper.vcv-host > .channel-item{width:100%;box-sizing:border-box;}
+.vcv-caret{margin-left:6px;font-size:9px;color:var(--vx-primary,#00ff41);opacity:.55;display:inline-block;transition:transform .18s,opacity .18s;}
+.channel-wrapper.vcv-open .vcv-caret{transform:rotate(90deg);opacity:1;}
+.vcv-sub{display:none;box-sizing:border-box;width:auto;margin:2px 6px 8px 30px;padding:7px 9px;border:1px solid var(--vx-primary-dim,#00ff411a);border-left:3px solid var(--vx-primary,#00ff41);border-radius:8px;background:linear-gradient(90deg,var(--vx-primary-dim,#00ff411a),transparent 70%);align-items:center;gap:8px;cursor:pointer;}
+.channel-wrapper.vcv-open .vcv-sub{display:flex;}
+.vcv-sub:hover{border-color:var(--vx-primary,#00ff41);background:linear-gradient(90deg,var(--vx-primary-dim,#00ff411a),var(--vx-primary-dim,#00ff411a) 60%,transparent);}
+.vcv-sub .ic{font-size:13px;filter:drop-shadow(0 0 6px var(--vx-primary-dim,#00ff411a));}
+.vcv-sub .lb{flex:1;font-family:var(--font-mono);font-size:10px;letter-spacing:1px;color:var(--vx-primary,#00ff41);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.vcv-sub .avs{display:flex;}
+.vcv-sub .avs img,.vcv-sub .avs i{width:16px;height:16px;border-radius:50%;border:1px solid var(--bg-color,#0d0d0d);margin-left:-5px;object-fit:cover;background:var(--panel-color,#241608);font-style:normal;font-size:8px;color:var(--vx-primary,#00ff41);display:flex;align-items:center;justify-content:center;}
+.vcv-sub .avs .mut{filter:grayscale(1) brightness(.7);}
+.vcv-sub .ct{font-family:var(--font-mono);font-size:9px;color:var(--vx-primary,#00ff41);border:1px solid var(--vx-primary-dim,#00ff411a);border-radius:8px;padding:1px 6px;}
+.vcv-sub .jn{font-family:var(--font-mono);font-size:9px;letter-spacing:1px;padding:3px 8px;border-radius:6px;border:1px solid var(--vx-primary,#00ff41);background:var(--vx-primary-dim,#00ff411a);color:var(--vx-primary,#00ff41);cursor:pointer;}
+.vcv-sub .jn:hover{filter:brightness(1.35);}
+.vcv-sub .jn.in{border-color:var(--vx-danger,#ff3b3b);background:transparent;color:var(--vx-danger,#ff3b3b);}
+.vcv-sub.live{border-color:var(--vx-primary,#00ff41);box-shadow:0 0 12px var(--vx-primary-dim,#00ff411a);}
+/* ---------- док ---------- */
+#vcv-dock{position:fixed;left:14px;bottom:14px;z-index:9992;display:flex;align-items:center;gap:10px;padding:8px 12px;border:1px solid var(--vx-primary-dim,#00ff411a);border-radius:12px;background:linear-gradient(160deg,var(--panel-color,#101a12),var(--bg-color,#0b0f0b));box-shadow:0 10px 30px rgba(0,0,0,.6);font-family:var(--font-mono);}
+#vcv-dock .st{display:flex;flex-direction:column;gap:2px;max-width:150px;}
+#vcv-dock .st b{font-size:10px;letter-spacing:1px;color:var(--vx-primary,#00ff41);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+#vcv-dock .st span{font-size:9px;color:var(--vx-primary,#00ff41);opacity:.55;}
+#vcv-dock .avs{display:flex;}
+#vcv-dock .avs .a{width:26px;height:26px;border-radius:50%;border:2px solid var(--bg-color,#241608);margin-left:-7px;object-fit:cover;background:var(--panel-color,#241608);color:var(--vx-primary,#00ff41);font-size:11px;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden;}
+#vcv-dock .avs .a img{width:100%;height:100%;object-fit:cover;}
+#vcv-dock .avs .a.mut::after{content:"🔇";position:absolute;right:-2px;bottom:-2px;font-size:9px;}
+#vcv-dock button{width:32px;height:32px;border-radius:9px;border:1px solid var(--vx-primary-dim,#00ff411a);background:var(--panel-color,#101a12);color:var(--vx-primary,#00ff41);cursor:pointer;font-size:14px;display:flex;align-items:center;justify-content:center;}
+#vcv-dock button:hover{border-color:var(--vx-primary,#00ff41);filter:brightness(1.3);}
+#vcv-dock button.off{border-color:var(--vx-danger,#ff3b3b);color:var(--vx-danger,#ff3b3b);}
+#vcv-dock button.leave{border-color:var(--vx-danger,#ff3b3b);color:var(--vx-danger,#ff3b3b);}
+/* ---------- сцена ---------- */
 .vc-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px;padding:4px 0 10px;}
-.vc-tile{position:relative;aspect-ratio:4/3;background:#111;border:1px solid #222;border-radius:10px;overflow:hidden;}
+.vc-tile{position:relative;aspect-ratio:4/3;background:var(--panel-color,#111);border:1px solid var(--border-color,#222);border-radius:10px;overflow:hidden;}
 .vc-tile video{width:100%;height:100%;object-fit:cover;}
 .vc-nick{position:absolute;bottom:4px;left:6px;font-size:10px;font-family:var(--font-mono);color:#fff;text-shadow:0 0 4px #000;}
 .vc-badges{position:absolute;top:4px;right:6px;display:flex;gap:4px;}
-.vc-flag{font-size:8px;font-family:var(--font-mono);padding:2px 5px;border-radius:6px;background:rgba(0,0,0,.6);color:var(--vx-danger);border:1px solid var(--vx-danger);}
-.vc-flag.ok{color:var(--vx-primary);border-color:var(--vx-primary);}
-.vc-controls{display:flex;gap:10px;justify-content:center;align-items:center;padding:10px 0 4px;flex-wrap:wrap;border-top:1px solid #1a2418;margin-top:6px;}
-.vc-btn{width:46px;height:46px;border-radius:50%;border:1px solid #333;background:#161616;color:#ccc;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:border-color .15s,color .15s,box-shadow .15s;}
-.vc-btn:hover{border-color:#6f8f5a;color:#d6e8c0;}
-.vc-btn.on{color:#9db87e;border-color:#6f8f5a;box-shadow:0 0 10px rgba(111,143,90,.35);}
-.vc-btn.danger{color:var(--vx-danger);border-color:var(--vx-danger);}
-.vc-btn.off{color:#e06a5a;border-color:#6b2018;background:#1a0e0c;}
+.vc-flag{font-size:8px;font-family:var(--font-mono);padding:2px 5px;border-radius:6px;background:rgba(0,0,0,.6);color:var(--vx-danger,#ff3b3b);border:1px solid var(--vx-danger,#ff3b3b);}
+.vc-flag.ok{color:var(--vx-primary,#00ff41);border-color:var(--vx-primary,#00ff41);}
+.vc-controls{display:flex;gap:10px;justify-content:center;align-items:center;padding:10px 0 4px;flex-wrap:wrap;border-top:1px solid var(--border-color,#1a2418);margin-top:6px;}
+.vc-btn{width:46px;height:46px;border-radius:50%;border:1px solid var(--border-color,#333);background:var(--panel-color,#161616);color:var(--vx-primary,#ccc);opacity:.75;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:box-shadow .15s,opacity .15s,border-color .15s;}
+.vc-btn:hover{opacity:1;border-color:var(--vx-primary,#00ff41);}
+.vc-btn.on{opacity:1;color:var(--vx-primary,#00ff41);border-color:var(--vx-primary,#00ff41);box-shadow:0 0 10px var(--vx-primary-dim,#00ff411a);}
+.vc-btn.off{opacity:1;color:var(--vx-danger,#ff3b3b);border-color:var(--vx-danger,#ff3b3b);}
+.vc-btn.danger{opacity:1;color:var(--vx-danger,#ff3b3b);border-color:var(--vx-danger,#ff3b3b);}
 .vc-btn .icon{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;}
 .vc-volwrap{display:flex;align-items:center;gap:6px;padding:0 4px;}
-.vc-volwrap span{font-family:var(--font-mono);font-size:9px;color:#6f8f5a;min-width:30px;text-align:right;}
-#vc-vol{-webkit-appearance:none;appearance:none;width:90px;height:4px;border-radius:2px;background:linear-gradient(90deg,#6f8f5a,#2a4a34);outline:none;cursor:pointer;}
-#vc-vol::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:14px;height:14px;border-radius:50%;background:#9db87e;border:2px solid #101a12;box-shadow:0 0 8px rgba(111,143,90,.6);cursor:pointer;}
-#vc-vol::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:#9db87e;border:2px solid #101a12;cursor:pointer;}
-.vc-room{display:flex;align-items:center;gap:10px;border:1px solid #222;border-radius:10px;padding:10px 12px;background:#0d0d0d;margin-bottom:8px;}
-.vc-room .vc-rname{flex:1;font-family:var(--font-mono);font-size:12px;color:#ccc;}
-.vc-room .vc-rcount{font-family:var(--font-mono);font-size:9px;color:#9db87e;border:1px solid #2a4a34;border-radius:8px;padding:2px 7px;}
-#vc-body{scrollbar-width:thin;scrollbar-color:#2a4a34 #0b0f0b;}
+.vc-volwrap span{font-family:var(--font-mono);font-size:9px;color:var(--vx-primary,#00ff41);min-width:30px;text-align:right;}
+#vc-vol{-webkit-appearance:none;appearance:none;width:90px;height:4px;border-radius:2px;background:linear-gradient(90deg,var(--vx-primary,#00ff41),var(--vx-primary-dim,#00ff411a));outline:none;cursor:pointer;}
+#vc-vol::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:14px;height:14px;border-radius:50%;background:var(--vx-primary,#00ff41);border:2px solid var(--bg-color,#101a12);box-shadow:0 0 8px var(--vx-primary-dim,#00ff411a);cursor:pointer;}
+#vc-vol::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:var(--vx-primary,#00ff41);border:2px solid var(--bg-color,#101a12);cursor:pointer;}
+.vc-room{display:flex;align-items:center;gap:10px;border:1px solid var(--border-color,#222);border-radius:10px;padding:10px 12px;background:var(--panel-color,#0d0d0d);margin-bottom:8px;}
+.vc-room .vc-rname{flex:1;font-family:var(--font-mono);font-size:12px;color:var(--vx-primary,#ccc);}
+.vc-room .vc-rcount{font-family:var(--font-mono);font-size:9px;color:var(--vx-primary,#00ff41);border:1px solid var(--vx-primary-dim,#00ff411a);border-radius:8px;padding:2px 7px;}
+#vc-body{scrollbar-width:thin;scrollbar-color:var(--vx-primary-dim,#00ff411a) var(--bg-color,#0b0f0b);}
 #vc-body::-webkit-scrollbar{width:8px;}
-#vc-body::-webkit-scrollbar-track{background:#0b0f0b;}
-#vc-body::-webkit-scrollbar-thumb{background:linear-gradient(#6f8f5a,#2a4a34);border-radius:4px;}
-#vc-body::-webkit-scrollbar-thumb:hover{background:#9db87e;}
-/* ---- голосовой подканал под каналом слева ---- */
-.vcv-caret{margin-left:6px;font-size:9px;color:#556;display:inline-block;transition:transform .18s,color .18s;}
-.channel-wrapper.vcv-open .vcv-caret{transform:rotate(90deg);color:#9db87e;}
-.vcv-sub{display:none;margin:2px 0 6px 26px;padding:6px 8px;border:1px solid #1f3a2a;border-left:3px solid #6f8f5a;border-radius:8px;background:linear-gradient(90deg,rgba(111,143,90,.12),rgba(13,13,13,.4));align-items:center;gap:8px;cursor:pointer;}
-.channel-wrapper.vcv-open .vcv-sub{display:flex;}
-.vcv-sub:hover{border-color:#6f8f5a;background:linear-gradient(90deg,rgba(111,143,90,.22),rgba(13,13,13,.5));}
-.vcv-sub .ic{font-size:13px;}
-.vcv-sub .lb{flex:1;font-family:var(--font-mono);font-size:10px;letter-spacing:1px;color:#9db87e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-.vcv-sub .avs{display:flex;}
-.vcv-sub .avs img,.vcv-sub .avs i{width:16px;height:16px;border-radius:50%;border:1px solid #0d0d0d;margin-left:-5px;object-fit:cover;background:#241608;font-style:normal;font-size:8px;color:#e8d9b5;display:flex;align-items:center;justify-content:center;}
-.vcv-sub .avs .mut{filter:grayscale(1) brightness(.7);}
-.vcv-sub .ct{font-family:var(--font-mono);font-size:9px;color:#6f8f5a;border:1px solid #2a4a34;border-radius:8px;padding:1px 6px;}
-.vcv-sub .jn{font-family:var(--font-mono);font-size:9px;letter-spacing:1px;padding:3px 8px;border-radius:6px;border:1px solid #6f8f5a;background:rgba(111,143,90,.15);color:#9db87e;cursor:pointer;}
-.vcv-sub .jn:hover{background:rgba(111,143,90,.35);color:#d6e8c0;}
-.vcv-sub .jn.in{border-color:#b3261e;background:rgba(179,38,30,.15);color:#e06a5a;}
-.vcv-sub.live{border-color:#6f8f5a;box-shadow:0 0 12px rgba(111,143,90,.25);}
-.vcv-sub.live .lb{color:#d6e8c0;}
-/* ---- док: голос живёт, пока листаешь чаты ---- */
-#vcv-dock{position:fixed;left:14px;bottom:14px;z-index:9992;display:flex;align-items:center;gap:10px;padding:8px 12px;border:1px solid #2a4a34;border-radius:12px;background:linear-gradient(160deg,#101a12,#0b0f0b);box-shadow:0 10px 30px rgba(0,0,0,.6);font-family:var(--font-mono);}
-#vcv-dock .st{display:flex;flex-direction:column;gap:2px;max-width:150px;}
-#vcv-dock .st b{font-size:10px;letter-spacing:1px;color:#9db87e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
-#vcv-dock .st span{font-size:9px;color:#5a6a50;}
-#vcv-dock .avs{display:flex;}
-#vcv-dock .avs .a{width:26px;height:26px;border-radius:50%;border:2px solid #241608;margin-left:-7px;object-fit:cover;background:#241608;color:#e8d9b5;font-size:11px;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden;}
-#vcv-dock .avs .a img{width:100%;height:100%;object-fit:cover;}
-#vcv-dock .avs .a.mut::after{content:"🔇";position:absolute;right:-2px;bottom:-2px;font-size:9px;}
-#vcv-dock button{width:32px;height:32px;border-radius:9px;border:1px solid #2a4a34;background:#101a12;color:#9db87e;cursor:pointer;font-size:14px;display:flex;align-items:center;justify-content:center;}
-#vcv-dock button:hover{border-color:#6f8f5a;color:#d6e8c0;}
-#vcv-dock button.off{border-color:#6b2018;background:#1a0e0c;color:#e06a5a;}
-#vcv-dock button.leave{border-color:#6b2018;background:linear-gradient(180deg,#4a1810,#2a0e08);color:#e06a5a;}
+#vc-body::-webkit-scrollbar-track{background:var(--bg-color,#0b0f0b);}
+#vc-body::-webkit-scrollbar-thumb{background:var(--vx-primary-dim,#00ff411a);border-radius:4px;}
+#vc-body::-webkit-scrollbar-thumb:hover{background:var(--vx-primary,#00ff41);}
 `;
     document.head.appendChild(style);
 
     const myUid = () => VXState.user.uid;
     const avatars = () => (VXState.ui && VXState.ui.avatars) || {};
     const chan = () => VXState.ui.activeChannelId || 'global';
-    const bc = (obj) => { obj.vc = VC.room; obj.from = myUid(); VXApp.Network.transmit(obj); };
+    const bc = (obj, to) => {
+        obj.vc = VC.room; obj.from = myUid();
+        if (to) { obj.to = to; obj.targetUid = to; }
+        VXApp.Network.transmit(obj);
+    };
     const roomCount = r => Object.keys(PRES[r] || {}).length;
 
-    // ---------- соединения (движок без изменений) ----------
+    // ---------- звук: autoplay-fix ----------
+    function ensureAudio() {
+        document.querySelectorAll('audio[id^="vc-audio-"]').forEach(a => {
+            a.volume = VC.vol; a.muted = VC.deafened;
+            const p = a.play(); if (p && p.catch) p.catch(() => {});
+        });
+    }
+    document.addEventListener('pointerdown', ensureAudio, true);
+    document.addEventListener('keydown', ensureAudio, true);
+
+    // ---------- соединения ----------
     function currentVideoTrack() {
         if (VC.screenOn && VC.screenStream) return VC.screenStream.getVideoTracks()[0];
         if (VC.camOn && VC.camStream) return VC.camStream.getVideoTracks()[0];
@@ -105,59 +122,78 @@
         const tr = currentVideoTrack();
         Object.values(VC.senders).forEach(s => { try { s.replaceTrack(tr); } catch (e) {} });
     }
-    function applyAudioPrefs() {
-        document.querySelectorAll('audio[id^="vc-audio-"]').forEach(a => { a.volume = VC.vol; a.muted = VC.deafened; });
-    }
     function createPC(uid) {
+        if (VC.pcs[uid]) return VC.pcs[uid];
         const pc = new RTCPeerConnection(ICE);
         VC.pcs[uid] = pc;
         if (VC.local) VC.local.getTracks().forEach(t => pc.addTrack(t, VC.local));
         VC.senders[uid] = pc.addTransceiver('video', { direction: 'sendrecv' }).sender;
-        pc.onicecandidate = ev => { if (ev.candidate) bc({ type: 'vc_ice', to: uid, candidate: ev.candidate }); };
+        pc.onicecandidate = ev => { if (ev.candidate) bc({ type: 'vc_ice', candidate: ev.candidate }, uid); };
+        pc.onnegotiationneeded = async () => {
+            try {
+                VC.making[uid] = true;
+                await pc.setLocalDescription();
+                bc({ type: 'vc_offer', sdp: pc.localDescription }, uid);
+            } catch (e) {} finally { VC.making[uid] = false; }
+        };
         pc.ontrack = ev => {
             if (!VC.remote[uid]) {
                 VC.remote[uid] = new MediaStream();
                 const a = document.createElement('audio');
-                a.autoplay = true; a.id = 'vc-audio-' + uid; a.srcObject = VC.remote[uid];
+                a.autoplay = true; a.playsInline = true; a.id = 'vc-audio-' + uid;
+                a.srcObject = VC.remote[uid];
                 a.volume = VC.vol; a.muted = VC.deafened;
                 document.body.appendChild(a);
+                const p = a.play(); if (p && p.catch) p.catch(() => {});
             }
             VC.remote[uid].addTrack(ev.track);
+            ensureAudio();
             renderTiles();
         };
         pc.oniceconnectionstatechange = () => {
             const s = pc.iceConnectionState;
             if (VC.roster[uid]) {
                 VC.roster[uid].conn = (s === 'connected' || s === 'completed') ? 'ok' : (s === 'failed' ? 'fail' : 'wait');
-                if (s === 'failed' && !(VC.restarts = VC.restarts || {})[uid]) {
-                    VC.restarts[uid] = true;
-                    try { pc.restartIce(); } catch (e) {}
-                    setTimeout(() => { VC.restarts[uid] = false; }, 5000);
+                if ((s === 'connected' || s === 'completed') && !VC.linked[uid]) {
+                    VC.linked[uid] = true;
+                    VXApp.UI.showToast('🔗 Голос связан: ' + (VC.roster[uid].nick || uid), 'info');
                 }
+                if (s === 'failed') {
+                    VC.linked[uid] = false;
+                    if (!(VC.restarts = VC.restarts || {})[uid]) {
+                        VC.restarts[uid] = true;
+                        try { pc.restartIce(); } catch (e) {}
+                        setTimeout(() => { VC.restarts[uid] = false; }, 5000);
+                    }
+                }
+                if (s === 'disconnected') setTimeout(() => { if (pc.iceConnectionState === 'disconnected') { try { pc.restartIce(); } catch (e) {} } }, 2500);
             }
             renderTiles();
         };
         return pc;
     }
     function removePeer(uid) {
-        if (VC.pcs[uid]) { VC.pcs[uid].close(); delete VC.pcs[uid]; delete VC.senders[uid]; }
+        if (VC.pcs[uid]) { try { VC.pcs[uid].close(); } catch (e) {} delete VC.pcs[uid]; delete VC.senders[uid]; }
         if (VC.remote[uid]) { delete VC.remote[uid]; const a = document.getElementById('vc-audio-' + uid); if (a) a.remove(); }
-        delete VC.roster[uid];
+        delete VC.roster[uid]; delete VC.linked[uid]; delete VC.making[uid];
         if (VC.room && PRES[VC.room]) delete PRES[VC.room][uid];
         renderTiles();
     }
     function join(room, openStage) {
+        if (!room) return;
         if (VC.room === room) { if (openStage) openVC(); return; }
         if (VC.room) leave(true);
         navigator.mediaDevices.getUserMedia({ audio: true, video: false }).then(stream => {
             VC.local = stream; VC.room = room;
             VC.micOn = true; VC.camOn = false; VC.screenOn = false;
-            VC.roster = {}; VC.roster[myUid()] = { nick: VXState.user.nickname, mic: true, cam: false, screen: false };
+            VC.roster = {}; VC.linked = {};
+            VC.roster[myUid()] = { nick: VXState.user.nickname, mic: true, cam: false, screen: false };
             if (!PRES[room]) PRES[room] = {};
             PRES[room][myUid()] = { nick: VXState.user.nickname, mic: true, last: Date.now() };
             openSet.add(room);
             renderStageOrList();
             bc({ type: 'vc_join', nick: VXState.user.nickname });
+            bc({ type: 'vc_hello', nick: VXState.user.nickname });
             bc({ type: 'vc_roster_req', nick: VXState.user.nickname });
             bc({ type: 'vc_ping', nick: VXState.user.nickname, mic: true });
             startPing();
@@ -176,13 +212,13 @@
         if (VC.screenStream) VC.screenStream.getTracks().forEach(t => t.stop());
         VC.local = VC.camStream = VC.screenStream = null;
         if (PRES[room]) delete PRES[room][myUid()];
-        VC.room = null; VC.roster = {};
+        VC.room = null; VC.roster = {}; VC.linked = {};
         stopPing();
         renderStageOrList(); renderDock(); decorate();
     }
     function startPing() {
         stopPing();
-        pingIV = setInterval(() => { if (VC.room) bc({ type: 'vc_ping', nick: VXState.user.nickname, mic: VC.micOn }); }, 10000);
+        pingIV = setInterval(() => { if (VC.room) bc({ type: 'vc_ping', nick: VXState.user.nickname, mic: VC.micOn }); }, 8000);
     }
     function stopPing() { clearInterval(pingIV); pingIV = null; }
 
@@ -193,28 +229,35 @@
         PRES[d.vc][d.from] = { nick: d.nick, mic: true, last: Date.now() };
         renderTiles(); decorate(); renderDock();
         const pc = createPC(d.from);
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        bc({ type: 'vc_offer', to: d.from, sdp: offer });
+        try {
+            VC.making[d.from] = true;
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            bc({ type: 'vc_offer', sdp: pc.localDescription }, d.from);
+        } catch (e) {} finally { VC.making[d.from] = false; }
+        bc({ type: 'vc_state', nick: VXState.user.nickname, mic: VC.micOn, cam: VC.camOn, screen: VC.screenOn });
     }
     async function onOffer(d) {
-        if (d.to !== myUid()) return;
+        if (d.to !== myUid() && d.targetUid !== myUid()) return;
         let pc = VC.pcs[d.from];
         if (!pc) pc = createPC(d.from);
-        if (pc.signalingState !== 'stable') { try { await pc.setLocalDescription({ type: 'rollback' }); } catch (e) {} }
-        await pc.setRemoteDescription(new RTCSessionDescription(d.sdp));
-        const ans = await pc.createAnswer();
-        await pc.setLocalDescription(ans);
-        bc({ type: 'vc_answer', to: d.from, sdp: ans });
+        const offerCollision = VC.making[d.from] || pc.signalingState !== 'stable';
+        if (offerCollision) { try { await pc.setLocalDescription({ type: 'rollback' }); } catch (e) { return; } }
+        try {
+            await pc.setRemoteDescription(new RTCSessionDescription(d.sdp));
+            const ans = await pc.createAnswer();
+            await pc.setLocalDescription(ans);
+            bc({ type: 'vc_answer', sdp: pc.localDescription }, d.from);
+        } catch (e) {}
     }
     async function onAnswer(d) {
-        if (d.to !== myUid()) return;
+        if (d.to !== myUid() && d.targetUid !== myUid()) return;
         const pc = VC.pcs[d.from];
         if (!pc || pc.signalingState === 'stable') return;
-        await pc.setRemoteDescription(new RTCSessionDescription(d.sdp));
+        try { await pc.setRemoteDescription(new RTCSessionDescription(d.sdp)); } catch (e) {}
     }
     async function onIce(d) {
-        if (d.to !== myUid() || !VC.pcs[d.from]) return;
+        if ((d.to !== myUid() && d.targetUid !== myUid()) || !VC.pcs[d.from]) return;
         try { await VC.pcs[d.from].addIceCandidate(new RTCIceCandidate(d.candidate)); } catch (e) {}
     }
     function onState(d) {
@@ -242,7 +285,7 @@
             return;
         }
         if (!VC.room || d.vc !== VC.room) return;
-        if (d.type === 'vc_join') onJoin(d);
+        if (d.type === 'vc_join' || d.type === 'vc_hello') onJoin(d);
         else if (d.type === 'vc_offer') onOffer(d);
         else if (d.type === 'vc_answer') onAnswer(d);
         else if (d.type === 'vc_ice') onIce(d);
@@ -254,10 +297,16 @@
     VXNetwork.prototype.connect = function (url) {
         const r = origConnect.call(this, url);
         const s = VXState.network.socket;
-        if (s && !s.dataset.vcHook2) {
-            s.dataset.vcHook2 = '1';
+        if (s && !s.dataset.vcHook3) {
+            s.dataset.vcHook3 = '1';
             s.addEventListener('message', onWs);
-            s.addEventListener('open', () => { if (VC.room) setTimeout(() => { bc({ type: 'vc_join', nick: VXState.user.nickname }); bc({ type: 'vc_ping', nick: VXState.user.nickname, mic: VC.micOn }); }, 2200); });
+            s.addEventListener('open', () => {
+                if (VC.room) setTimeout(() => {
+                    bc({ type: 'vc_join', nick: VXState.user.nickname });
+                    bc({ type: 'vc_hello', nick: VXState.user.nickname });
+                    bc({ type: 'vc_ping', nick: VXState.user.nickname, mic: VC.micOn });
+                }, 2200);
+            });
         }
         return r;
     };
@@ -301,24 +350,27 @@
     function setDeafened(v) {
         VC.deafened = v;
         localStorage.setItem(LS_DEAF, v ? '1' : '0');
-        applyAudioPrefs(); syncControls(); renderDock();
+        ensureAudio(); syncControls(); renderDock();
     }
     function setVol(v) {
         VC.vol = Math.max(0, Math.min(1, v));
         localStorage.setItem(LS_VOL, String(VC.vol));
-        applyAudioPrefs(); syncControls();
+        ensureAudio(); syncControls();
     }
 
-    // ---------- подканалы слева ----------
+    // ---------- подканалы слева: ПОД каналом, активный раскрыт сам ----------
     function decorate() {
         const chans = VXState.ui.channels || [];
         const byName = {};
         chans.forEach(c => { byName[c.name] = c; });
+        const active = VXState.ui.activeChannelId;
         document.querySelectorAll('.channel-wrapper').forEach(w => {
             const nm = w.querySelector('.ch-name');
             if (!nm) return;
             const ch = byName[nm.textContent];
-            if (!ch || ch.isPrivate || String(ch.id).indexOf('private_') === 0) return;
+            if (!ch || ch.isPrivate || String(ch.id).indexOf('private_') === 0) { w.classList.remove('vcv-host'); return; }
+            w.classList.add('vcv-host');
+            if (ch.id === active) openSet.add(ch.id);
             if (!nm.querySelector('.vcv-caret')) {
                 const c = document.createElement('span');
                 c.className = 'vcv-caret'; c.textContent = '▸';
@@ -338,13 +390,12 @@
             }
             const room = PRES[ch.id] || {};
             const uids = Object.keys(room);
-            const n = uids.length;
-            sub.classList.toggle('live', n > 0);
-            sub.querySelector('.ct').textContent = n;
+            sub.classList.toggle('live', uids.length > 0);
+            sub.querySelector('.ct').textContent = uids.length;
             sub.querySelector('.avs').innerHTML = uids.slice(0, 5).map(uid => {
                 const av = avatars()[uid];
-                const mut = room[uid].mic === false ? ' mut' : '';
-                return av ? '<img class="' + mut.trim() + '" src="' + av + '" title="' + (room[uid].nick || '') + '">' : '<i class="' + mut.trim() + '">' + (room[uid].nick || '?').charAt(0).toUpperCase() + '</i>';
+                const mut = room[uid].mic === false ? 'mut' : '';
+                return av ? '<img class="' + mut + '" src="' + av + '" title="' + (room[uid].nick || '') + '">' : '<i class="' + mut + '">' + (room[uid].nick || '?').charAt(0).toUpperCase() + '</i>';
             }).join('');
             const btn = sub.querySelector('.jn');
             const inHere = VC.room === ch.id;
@@ -354,9 +405,15 @@
         });
     }
     function scheduleDecorate() { clearTimeout(decoT); decoT = setTimeout(decorate, 40); }
-    if (VXInterface && VXInterface.prototype && VXInterface.prototype.renderChannels) {
-        const origRender = VXInterface.prototype.renderChannels;
-        VXInterface.prototype.renderChannels = function () { const r = origRender.call(this); scheduleDecorate(); return r; };
+    if (VXInterface && VXInterface.prototype) {
+        if (VXInterface.prototype.renderChannels) {
+            const origRender = VXInterface.prototype.renderChannels;
+            VXInterface.prototype.renderChannels = function () { const r = origRender.call(this); scheduleDecorate(); return r; };
+        }
+        if (VXInterface.prototype.switchChannel) {
+            const origSwitch = VXInterface.prototype.switchChannel;
+            VXInterface.prototype.switchChannel = function (id) { const r = origSwitch.apply(this, arguments); openSet.add(id); scheduleDecorate(); return r; };
+        }
     }
     document.addEventListener('click', e => {
         const item = e.target.closest('.channel-item');
@@ -366,7 +423,7 @@
         if (!nm) return;
         const ch = (VXState.ui.channels || []).find(c => c.name === nm.textContent);
         if (!ch || ch.isPrivate) return;
-        if (openSet.has(ch.id)) openSet.delete(ch.id); else openSet.add(ch.id);
+        if (openSet.has(ch.id) && ch.id !== VXState.ui.activeChannelId) openSet.delete(ch.id); else openSet.add(ch.id);
         scheduleDecorate();
     }, true);
     const mo = new MutationObserver(scheduleDecorate);
@@ -376,12 +433,12 @@
         return false;
     };
     if (!watch()) setTimeout(watch, 1000);
-    setInterval(decorate, 5000);
+    setInterval(decorate, 4000);
     pruneIV = setInterval(() => {
         let changed = false;
         Object.keys(PRES).forEach(r => {
             Object.keys(PRES[r]).forEach(uid => {
-                if (uid !== myUid() && Date.now() - PRES[r][uid].last > 30000) { delete PRES[r][uid]; changed = true; }
+                if (uid !== myUid() && Date.now() - PRES[r][uid].last > 25000) { delete PRES[r][uid]; changed = true; }
             });
         });
         if (changed) { decorate(); renderDock(); if (modal && modal.classList.contains('active') && !VC.room) renderStageOrList(); }
@@ -410,7 +467,6 @@
     }
 
     // ---------- сцена / список комнат ----------
-    let modal = null;
     function build() {
         modal = document.createElement('div');
         modal.className = 'overlay'; modal.id = 'vc-modal';
@@ -426,7 +482,7 @@
         const title = document.getElementById('vc-title');
         if (!VC.room) {
             title.innerText = 'ГОЛОСОВЫЕ КАНАЛЫ';
-            body.innerHTML = '<div class="vxt-empty" style="font-size:11px;color:#7a8a70;padding:6px 2px 10px;">Голос живёт подканалами: раскрой канал слева (▸) и войди в «🔊 голосовой». Здесь — живые комнаты сети и запасные лаунжи.</div>';
+            body.innerHTML = '<div style="font-size:11px;color:var(--vx-primary,#00ff41);opacity:.6;padding:6px 2px 10px;font-family:var(--font-mono);">Голос живёт подканалами: канал слева раскрыт (▾) — под ним «🔊 голосовой». Здесь — живые комнаты сети и запасные лаунжи.</div>';
             const rooms = {};
             DEFAULT_ROOMS.forEach(r => { rooms[r] = true; });
             Object.keys(PRES).forEach(r => { if (roomCount(r) > 0) rooms[r] = true; });
@@ -448,7 +504,7 @@
             '<button class="vc-btn on" id="vc-mic" title="Микрофон"><svg class="icon" viewBox="0 0 24 24"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg></button>' +
             '<button class="vc-btn" id="vc-cam" title="Камера (по умолчанию выкл)"><svg class="icon" viewBox="0 0 24 24"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg></button>' +
             '<button class="vc-btn" id="vc-screen" title="Демонстрация экрана"><svg class="icon" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></button>' +
-            '<button class="vc-btn" id="vc-deaf" title="Заглушить всех (звук)"><svg class="icon" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5z"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg></button>' +
+            '<button class="vc-btn" id="vc-deaf" title="Заглушить всех"><svg class="icon" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5z"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg></button>' +
             '<div class="vc-volwrap"><input type="range" id="vc-vol" min="0" max="1" step="0.05" title="Громкость собеседников"><span id="vc-volv">100%</span></div>' +
             '<button class="vc-btn" id="vc-min" title="Свернуть в док (голос остаётся)"><svg class="icon" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg></button>' +
             '<button class="vc-btn danger" id="vc-leave" title="Выйти из голоса"><svg class="icon" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg></button>' +
@@ -489,9 +545,10 @@
                 if (uid === myUid()) vid.srcObject = (VC.screenOn && VC.screenStream) ? VC.screenStream : VC.camStream;
                 else if (VC.remote[uid]) vid.srcObject = VC.remote[uid];
                 tile.appendChild(vid);
+                const p = vid.play(); if (p && p.catch) p.catch(() => {});
             } else {
                 const ph = document.createElement('div');
-                ph.style.cssText = 'width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-family:var(--font-mono);font-size:26px;color:#555;';
+                ph.style.cssText = 'width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-family:var(--font-mono);font-size:26px;color:var(--vx-primary,#555);opacity:.5;';
                 ph.textContent = (r.nick || '?').charAt(0).toUpperCase();
                 tile.appendChild(ph);
             }
@@ -500,6 +557,7 @@
             if (r.screen) badges.innerHTML += '<span class="vc-flag ok">SCREEN</span>';
             if (uid !== myUid() && r.conn === 'wait') badges.innerHTML += '<span class="vc-flag">LINK...</span>';
             if (uid !== myUid() && r.conn === 'fail') badges.innerHTML += '<span class="vc-flag">NO LINK</span>';
+            if (uid !== myUid() && r.conn === 'ok') badges.innerHTML += '<span class="vc-flag ok">LIVE</span>';
             const nick = document.createElement('div'); nick.className = 'vc-nick';
             nick.textContent = r.nick + (uid === myUid() ? ' (ты)' : '');
             tile.appendChild(badges); tile.appendChild(nick);
@@ -512,7 +570,6 @@
         renderStageOrList();
     }
 
-    // ---------- значка наушников в левой панели больше нет ----------
     const legacy = document.getElementById('btn-voice-channels');
     if (legacy) legacy.remove();
 
